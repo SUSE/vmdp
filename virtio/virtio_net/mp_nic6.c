@@ -297,6 +297,13 @@ vnif_get_mdl_sg_cnt(PMDL mdl)
     return sg_cnt;
 }
 
+/*
+ * Returned by vnif_collapse_tx() (through vnif_build_sg()) when the TCB pool
+ * runs dry while collapsing: a transient shortage, the send is retried once
+ * TCBs come back, unlike a 0 return which is a hard failure.
+ */
+#define VNIF_TX_NO_TCB ((UINT)-1)
+
 static UINT
 vnif_collapse_tx(PVNIF_ADAPTER adapter,
                  TCB *tcb,
@@ -468,7 +475,7 @@ vnif_collapse_tx(PVNIF_ADAPTER adapter,
                             DPRINTK(DPRTL_ON,
                                     ("%s: available tcbs at start %d\n",
                                     __func__, avail_tcbs));
-                            return 0;
+                            return VNIF_TX_NO_TCB;
                         }
                     }
                 }
@@ -902,7 +909,13 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
         if (nb_len > (PAGE_SIZE
                       - P8021_BYTE_LEN  /* Potential vlan info */
                       - adapter->buffer_offset)) {
-            if (sg_cnt > adapter->max_sg_el) {
+            /*
+             * Same predicate as the collapse in vnif_build_sg(): sg_cnt,
+             * plus one for an inserted 802.1Q tag, reaching max_sg_el.
+             */
+            if (sg_cnt + (vnif_get_8021q_info(nb_list,
+                                adapter->priority_vlan_support) ? 1 : 0)
+                    >= adapter->max_sg_el) {
                 needed_tcbs = (nb_len / (PAGE_SIZE - adapter->buffer_offset))
                               + 1;
                 avail_tcbs =
@@ -953,6 +966,13 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
             }
         }
 
+        if (len == VNIF_TX_NO_TCB) {
+            /* Ran out of TCBs while collapsing: retry when some return. */
+            DPRINTK(DPRTL_UNEXPD, ("** Ran out of tcbs in collapse.\n"));
+            status = NDIS_STATUS_RESOURCES;
+            break;
+        }
+
 #ifdef DBG
         if (sg_cnt > max_sg_cnt) {
             PRINTK(("max_sg_cnt %d\n", sg_cnt));
@@ -990,7 +1010,13 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
         }
     } /* for */
 
-    /* tcb is non-null if there was an error and couldn't send it. */
+    /*
+     * tcb is non-null if there was an error and couldn't send it.  nBusySend
+     * was incremented once for this NB, not once per TCB of a collapse chain.
+     */
+    if (tcb != NULL) {
+        VNIFInterlockedDecrement(adapter->nBusySend);
+    }
     while (tcb != NULL) {
         tcb->nb = NULL;
         tcb->nb_list = NULL;
@@ -998,7 +1024,6 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
         tcb = tcb->next;
         ftcb->next = NULL;
         InsertHeadList(&adapter->path[path_id].tcb_free_list, &ftcb->list);
-        VNIFInterlockedDecrement(adapter->nBusySend);
     }
 
     if (status == NDIS_STATUS_RESOURCES) {
@@ -1026,7 +1051,12 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
      * All the NetBuffers in the NetBufferList has been processed,
      * If the NetBufferList is in queue now, dequeue it.
      */
-    if (nb_to_send == NULL) {
+    /*
+     * On a send error the NetBufferList is completed below, so it is done
+     * here too: if it stayed in sending_nbl (and at the head of the queue),
+     * every later send would be queued and never sent.
+     */
+    if (nb_to_send == NULL || send_status != NDIS_STATUS_SUCCESS) {
         if (bFromQueue) {
             DPRINTK(DPRTL_TX,
                 ("** VNIFSendNetBufferList: RemoveHeadQueue SendWait nbl %p\n",
