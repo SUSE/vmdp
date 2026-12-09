@@ -244,6 +244,20 @@ MPRestart(IN NDIS_HANDLE MiniportAdapterContext,
 
     KeRaiseIrql(DISPATCH_LEVEL, &old_irql);
     for (i = 0; i < adapter->num_paths; i++) {
+#if NDIS_SUPPORT_NDIS685
+        /*
+         * While not ready, a TX interrupt masks the queue without requesting
+         * the poll, and the drain leaves queued sends in send_wait_queue.
+         * Request the TX poll now, otherwise completions are never reaped
+         * and queued sends never leave once nothing is in flight.
+         */
+        if (adapter->b_use_ndis_poll == TRUE
+                && adapter->path[i].tx_poll_context.nph != NULL
+                && (VNIF_RING_HAS_UNCONSUMED_RESPONSES(adapter->path[i].tx)
+                    || !IsQueueEmpty(&adapter->path[i].send_wait_queue))) {
+            NdisRequestPoll(adapter->path[i].tx_poll_context.nph, NULL);
+        }
+#endif
         num_rx_to_process = VNIF_RING_HAS_UNCONSUMED_RESPONSES(
             adapter->path[i].rx);
         if (num_rx_to_process != 0){
