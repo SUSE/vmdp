@@ -255,6 +255,7 @@ typedef struct _virtio_sp_dev_ext {
     uint64_t        features;
     ULONG           num_queues;
     uint32_t        queue_depth;
+    volatile LONG   rr_queue_index;     /* queue choice without perf hint */
     ULONG           msi_vectors;
 
     UCHAR           pci_cfg_buf[sizeof(PCI_COMMON_CONFIG)];

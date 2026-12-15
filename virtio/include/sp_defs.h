@@ -98,6 +98,12 @@ typedef struct {
         (_srb)->TargetId,                                                   \
         (_srb)->Lun,                                                        \
         (_dev)->queue_depth)
+#define SP_SET_QUEUE_DEPTH_VAL(_dev, _srb, _depth)                          \
+    StorPortSetDeviceQueueDepth((_dev),                                     \
+        (_srb)->PathId,                                                     \
+        (_srb)->TargetId,                                                   \
+        (_srb)->Lun,                                                        \
+        (_depth))
 
 #define sp_build_sgl StorPortGetScatterGatherList
 
@@ -140,6 +146,7 @@ typedef struct {
 #define SP_GET_PHYSICAL_ADDRESS ScsiPortGetPhysicalAddress
 #define SP_GET_DEVICE_BASE ScsiPortGetDeviceBase
 #define SP_SET_QUEUE_DEPTH(_dev, _srb)
+#define SP_SET_QUEUE_DEPTH_VAL(_dev, _srb, _depth)
 #define SP_ISSUE_DPC(_d, _dpc, _s1, _s2)
 #define SP_SYNCHRONIZE_ACCESS(_dev, _func, _arg)                            \
     _func((_dev), (_arg))

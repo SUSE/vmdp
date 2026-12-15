@@ -492,7 +492,9 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
     }
 
     if (dev_ext->queue_depth) {
-        SP_SET_QUEUE_DEPTH(dev_ext, srb);
+        /* Per LUN depth covers all request queues, not just one. */
+        SP_SET_QUEUE_DEPTH_VAL(dev_ext, srb,
+                               dev_ext->queue_depth * dev_ext->num_queues);
     }
 }
 
@@ -606,9 +608,6 @@ virtio_blk_get_lba(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 BOOLEAN
 virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
-#ifdef IS_STORPORT
-    STARTIO_PERFORMANCE_PARAMETERS param;
-#endif
     PHYSICAL_ADDRESS pa;
     vbif_srb_ext_t *srb_ext;
     KLOCK_QUEUE_HANDLE lh;
@@ -616,8 +615,8 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     ULONG qidx;
 #ifndef IS_STORPORT
     ULONG wait   = 100000;
-#endif
     ULONG status = SRB_STATUS_ERROR;
+#endif
     int num_free;
 
     srb_ext = (vbif_srb_ext_t *)srb->SrbExtension;
@@ -625,17 +624,7 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     DPRINTK(DPRTL_TRC, ("%s: %s.\n", VIRTIO_SP_DRIVER_NAME, __func__));
 
 #ifdef IS_STORPORT
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-        } else {
-            qidx = 0;
-        }
-    } else {
-        qidx = 0;
-    }
+    qidx = virtio_sp_get_queue_index(dev_ext, srb);
 #else
     qidx = 0;
 #endif
@@ -718,13 +707,9 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 BOOLEAN
 virtio_blk_do_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
-#ifdef IS_STORPORT
-    STARTIO_PERFORMANCE_PARAMETERS param;
-#endif
     vbif_srb_ext_t *srb_ext;
     PHYSICAL_ADDRESS pa;
     KLOCK_QUEUE_HANDLE lh;
-    ULONG status;
     ULONG qidx;
     ULONG len = 0UL;
     int num_free;
@@ -732,17 +717,7 @@ virtio_blk_do_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext = (vbif_srb_ext_t *)srb->SrbExtension;
 
 #ifdef IS_STORPORT
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-        } else {
-            qidx = 0;
-        }
-    } else {
-        qidx = 0;
-    }
+    qidx = virtio_sp_get_queue_index(dev_ext, srb);
 #else
     qidx = 0;
 #endif
@@ -841,7 +816,6 @@ virtio_blk_fill_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 BOOLEAN
 virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
-    STARTIO_PERFORMANCE_PARAMETERS param;
     vbif_srb_ext_t *srb_ext;
     PUNMAP_LIST_HEADER unmap_list;
     PVOID srb_buf;
@@ -854,7 +828,6 @@ virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     ULONG i;
     ULONG len = 0UL;
     ULONG qidx = 0;
-    ULONG status;
     int num_free;
     USHORT blk_descr_cnt;
     USHORT blk_desc_data_len;
@@ -918,17 +891,7 @@ virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext->sg[2].phys_addr = pa.QuadPart;
     srb_ext->sg[2].len = sizeof(srb_ext->vbr.status);
 
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-        } else {
-            qidx = 0;
-        }
-    } else {
-        qidx = 0;
-    }
+    qidx = virtio_sp_get_queue_index(dev_ext, srb);
 
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
     if (dev_ext->indirect) {

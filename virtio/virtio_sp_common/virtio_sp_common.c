@@ -577,18 +577,51 @@ sp_disable_int_callback(virtio_sp_dev_ext_t *dev_ext)
 }
 #endif
 
-BOOLEAN
-virtio_scsi_do_cmd(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
+/*
+ * Pick the request queue for an srb: the queue of the MSI-X message StorPort
+ * will complete it on.  When StorPort gives no hint (no MessageNumber), the
+ * blk driver spreads requests round-robin instead of always using the first
+ * request queue.
+ */
+ULONG
+virtio_sp_get_queue_index(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
 #ifdef IS_STORPORT
     STARTIO_PERFORMANCE_PARAMETERS param;
+    ULONG status;
+
+    if (dev_ext->num_queues > 1) {
+        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
+        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
+        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
+            DPRINTK(DPRTL_IO, ("%s: perf: qidx %d msgid %d\n",
+                    VIRTIO_SP_DRIVER_NAME, param.MessageNumber - 1,
+                    param.MessageNumber));
+            return param.MessageNumber - 1;
+        }
+#ifdef VIRTIO_BLK_DRIVER
+        return VIRTIO_SCSI_QUEUE_REQUEST
+            + ((ULONG)InterlockedIncrement(&dev_ext->rr_queue_index)
+                % dev_ext->num_queues);
 #endif
+    }
+#else
+    UNREFERENCED_PARAMETER(dev_ext);
+    UNREFERENCED_PARAMETER(srb);
+#endif
+    return VIRTIO_SCSI_QUEUE_REQUEST;
+}
+
+BOOLEAN
+virtio_scsi_do_cmd(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
+{
     PHYSICAL_ADDRESS pa;
     virtio_sp_srb_ext_t *srb_ext;
     KLOCK_QUEUE_HANDLE lh;
-    NTSTATUS status;
     ULONG len;
     ULONG qidx;
+    ULONG tries;
+    ULONG i;
     int num_free;
 
     VBIF_SET_FLAG(dev_ext->sp_locks, (BLK_ADD_L));
@@ -600,58 +633,62 @@ virtio_scsi_do_cmd(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 
     srb_ext = (virtio_sp_srb_ext_t *)srb->SrbExtension;
 
-#ifdef IS_STORPORT
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-            DPRINTK(DPRTL_IO, ("%s: perf: qidx %d msgid %d\n",
-                    VIRTIO_SP_DRIVER_NAME, qidx, param.MessageNumber));
-        } else {
-            qidx = VIRTIO_SCSI_QUEUE_REQUEST;
-            DPRINTK(DPRTL_IO, ("%s: perf failed %x: qidx %d\n",
-                               VIRTIO_SP_DRIVER_NAME, status, qidx));
-        }
-    } else {
-        qidx = VIRTIO_SCSI_QUEUE_REQUEST;
-        DPRINTK(DPRTL_IO, ("perf use 1 queue: qidx %d\n", qidx));
-    }
+    qidx = virtio_sp_get_queue_index(dev_ext, srb);
+
+    /*
+     * StorPort is told the capacity of all request queues together, so the
+     * chosen queue can be full while others have room.  The blk driver tries
+     * the other request queues before reporting busy.
+     */
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+    tries = dev_ext->num_queues;
 #else
-    qidx = VIRTIO_SCSI_QUEUE_REQUEST;
+    tries = 1;
 #endif
 
-    DPRINTK(DPRTL_PWR, ("%s: srb %p qidx %d\n", __func__, srb, qidx));
+    for (i = 0; i < tries; i++) {
+        DPRINTK(DPRTL_PWR, ("%s: srb %p qidx %d\n", __func__, srb, qidx));
 
-    KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
-    if (dev_ext->indirect) {
-        pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
-        num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr,
-            srb_ext->vr_desc,
-            pa.QuadPart);
-    } else {
-        num_free = vq_add_buf(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr);
-    }
-    if (num_free >= 0) {
-        vq_kick(dev_ext->vq[qidx]);
-        SP_SHOULD_NOTIFY_NEXT(dev_ext, srb, srb_ext, num_free);
-        DPRINTK(DPRTL_TRC, ("%s %s: out TRUE - srb %x added %d\n",
-                            VIRTIO_SP_DRIVER_NAME,  __func__, srb, ++g_addb));
-        VBIF_CLEAR_FLAG(dev_ext->sp_locks, (BLK_ADD_L));
+        KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx],
+                                                 &lh);
+        if (dev_ext->indirect) {
+            pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
+            num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
+                &srb_ext->sg[0],
+                srb_ext->out,
+                srb_ext->in,
+                &srb_ext->vbr,
+                srb_ext->vr_desc,
+                pa.QuadPart);
+        } else {
+            num_free = vq_add_buf(dev_ext->vq[qidx],
+                &srb_ext->sg[0],
+                srb_ext->out,
+                srb_ext->in,
+                &srb_ext->vbr);
+        }
+        if (num_free >= 0) {
+            vq_kick(dev_ext->vq[qidx]);
+            SP_SHOULD_NOTIFY_NEXT(dev_ext, srb, srb_ext, num_free);
+            DPRINTK(DPRTL_TRC, ("%s %s: out TRUE - srb %x added %d\n",
+                                VIRTIO_SP_DRIVER_NAME,  __func__, srb, ++g_addb));
+            VBIF_CLEAR_FLAG(dev_ext->sp_locks, (BLK_ADD_L));
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            return TRUE;
+        }
         KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
-        return TRUE;
-    }
-    KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
 
+        DPRINTK(DPRTL_IO, ("%s %s: queue %d full\n",
+                           VIRTIO_SP_DRIVER_NAME, __func__, qidx));
+        qidx = VIRTIO_SCSI_QUEUE_REQUEST
+            + ((qidx - VIRTIO_SCSI_QUEUE_REQUEST + 1) % dev_ext->num_queues);
+    }
+
+#if defined VIRTIO_BLK_DRIVER
+    SP_BUSY(dev_ext, VSP_BUSY_REQUESTS_TO_COMPLETE);
+#else
     SP_BUSY(dev_ext, max(dev_ext->queue_depth, 5));
+#endif
     DPRINTK(DPRTL_UNEXPD, ("%s %s: busy out FALSE\n",
                            VIRTIO_SP_DRIVER_NAME, __func__));
     VBIF_CLEAR_FLAG(dev_ext->sp_locks, (BLK_ADD_L));
@@ -800,6 +837,9 @@ virtio_sp_init_dev_ext(virtio_sp_dev_ext_t *dev_ext, KIRQL irql)
     dev_ext->queue_depth = (ULONG)VSP_QUEUE_DEPTH_NOT_SET;
     sp_registry_read(dev_ext, (PUCHAR)PVCTRL_QDEPTH_STR, REG_DWORD,
                      &dev_ext->queue_depth);
+#ifdef VIRTIO_BLK_DRIVER
+    dev_ext->rr_queue_index = -1;
+#endif
 #if defined VIRTIO_SCSI_DRIVER
     dev_ext->underruns = 0;
     dev_ext->inquiry_supported = FALSE;
@@ -1131,6 +1171,41 @@ virtio_sp_init_num_queues(virtio_sp_dev_ext_t *dev_ext, ULONG *max_queues)
             VIRTIO_SP_DRIVER_NAME, __func__, dev_ext->num_queues));
 }
 
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
+    && (NTDDI_VERSION >= NTDDI_WIN8)
+/*
+ * Tell StorPort how many requests the device can take: the per queue depth
+ * (same rule as virtio_sp_initialize) times the number of request queues.
+ * Without this StorPort uses its small default and throttles the device.
+ */
+static void
+virtio_sp_set_io_capacity(virtio_sp_dev_ext_t *dev_ext,
+                          PPORT_CONFIGURATION_INFORMATION config_info,
+                          uint16_t req_q_num,
+                          ULONG num_queues)
+{
+    ULONG qdepth;
+
+    if (!(dev_ext->op_mode & OP_MODE_NORMAL) || req_q_num == 0) {
+        return;
+    }
+    qdepth = dev_ext->indirect ? req_q_num
+                               : req_q_num / VIRTIO_SP_MAX_SGL_ELEMENTS;
+    if (dev_ext->queue_depth < qdepth) {
+        qdepth = dev_ext->queue_depth;      /* registry override */
+    }
+    if (qdepth == 0) {
+        return;
+    }
+    config_info->MaxIOsPerLun = qdepth * num_queues;
+    config_info->InitialLunQueueDepth = config_info->MaxIOsPerLun;
+    config_info->MaxNumberOfIO = config_info->MaxIOsPerLun;
+    PRINTK(("%s %s: queue depth %d x %d queues = %d\n",
+            VIRTIO_SP_DRIVER_NAME, __func__, qdepth, num_queues,
+            config_info->MaxNumberOfIO));
+}
+#endif
+
 static NTSTATUS
 virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                                     PPORT_CONFIGURATION_INFORMATION config_info)
@@ -1148,6 +1223,9 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
     ULONG num_queues;
     ULONG i;
     uint16_t num;
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+    uint16_t req_q_num = 0;
+#endif
 
 
     virtio_sp_init_num_queues(dev_ext, &num_queues);
@@ -1177,12 +1255,22 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                     VIRTIO_SP_DRIVER_NAME, __func__));
             return SP_RETURN_ERROR;
         }
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+        if (i == VIRTIO_SCSI_QUEUE_REQUEST) {
+            req_q_num = num;
+        }
+#endif
         total_vring_size += ROUND_TO_PAGES(rsize);
         total_vq_size += ROUND_TO_CACHE_LINES(qsize);
         RPRINTK(DPRTL_ON, ("%s %s: num = %d\n\trsize = %d %d, qsize = %d %d\n",
                            VIRTIO_SP_DRIVER_NAME, __func__,
                            num, rsize, total_vring_size, qsize, total_vq_size));
     }
+
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
+    && (NTDDI_VERSION >= NTDDI_WIN8)
+    virtio_sp_set_io_capacity(dev_ext, config_info, req_q_num, num_queues);
+#endif
 
 #ifdef USE_STORPORT_DPC
     total_dpc_size = sizeof(STOR_DPC) * max_queues;
