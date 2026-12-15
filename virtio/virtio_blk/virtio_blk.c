@@ -68,6 +68,18 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                 ("%s %x: SCSIOP_READ_CAPACITY(16)\n",
                  VIRTIO_SP_DRIVER_NAME, Srb->TargetId));
 
+            /*
+             * 0x9E is SERVICE ACTION IN(16).  Only READ CAPACITY(16) is
+             * supported; GET LBA STATUS and the others must be rejected,
+             * not answered with READ CAPACITY data.
+             */
+            if (Srb->Cdb[0] == SCSIOP_READ_CAPACITY16
+                    && ((PCDB)&Srb->Cdb[0])->READ_CAPACITY16.ServiceAction
+                        != SERVICE_ACTION_READ_CAPACITY16) {
+                Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+                break;
+            }
+
             info = &dev_ext->info;
             last_sector =
                 (info->capacity / (info->blk_size / SECTOR_SIZE)) - 1;

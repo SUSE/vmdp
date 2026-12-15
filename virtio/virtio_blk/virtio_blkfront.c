@@ -468,13 +468,14 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                 ppage->LBPRZ = 0;
                 ppage->LBPWS10 = 0;
                 ppage->LBPWS = 0;
-                if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD)) {
-                    ppage->LBPU = 1;
-                    ppage->ProvisioningType = PROVISIONING_TYPE_THIN;
-                } else {
-                    ppage->LBPU = 0;
-                    ppage->ProvisioningType = PROVISIONING_TYPE_RESOURCE;
-                }
+                ppage->LBPU =
+                    IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD) ? 1 : 0;
+                /*
+                 * virtio-blk reports discard support, but not how the backing
+                 * storage is provisioned.  Reporting THIN makes Windows use
+                 * GET LBA STATUS during ReTrim.
+                 */
+                ppage->ProvisioningType = PROVISIONING_TYPE_UNKNOWN;
             } else {
                 PRINTK(("%x: VPD_LOGICAL_BLOCK_PROVISIONING buf too small.\n",
                          srb->TargetId));
