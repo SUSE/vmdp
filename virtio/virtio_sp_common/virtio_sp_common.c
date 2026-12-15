@@ -449,6 +449,25 @@ sp_adapter_control(
     return status;
 }
 
+/*
+ * Device configuration change (e.g. online resize): re-read the config and
+ * tell StorPort to rescan.  The virtqueues, their locks and DPCs were sized
+ * for dev_ext->num_queues at initialization, so a config change must not
+ * change it: virtio_sp_get_device_config() sets it back to the device's
+ * queue count, which can be larger than the number of queues set up.
+ */
+static void
+virtio_sp_config_changed(virtio_sp_dev_ext_t *dev_ext)
+{
+    ULONG num_queues = dev_ext->num_queues;
+
+    RPRINTK(DPRTL_ON, ("%s %s: config change\n",
+                       VIRTIO_SP_DRIVER_NAME, __func__));
+    virtio_sp_get_device_config(dev_ext);
+    dev_ext->num_queues = num_queues;
+    SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
+}
+
 BOOLEAN
 sp_interrupt(virtio_sp_dev_ext_t *dev_ext)
 {
@@ -471,6 +490,12 @@ sp_interrupt(virtio_sp_dev_ext_t *dev_ext)
     reason = virtio_device_read_isr_status(&dev_ext->vdev);
     DPRINTK(DPRTL_INT, ("%s %s: isr reason %d\n",
                         VIRTIO_SP_DRIVER_NAME, __func__, reason));
+#ifdef VIRTIO_BLK_DRIVER
+    if (reason & VIRTIO_PCI_ISR_CONFIG) {
+        virtio_sp_config_changed(dev_ext);
+        int_serviced = TRUE;
+    }
+#endif
     if (reason > 0
             || (dev_ext->op_mode & (OP_MODE_HIBERNATE | OP_MODE_CRASHDUMP))) {
 
@@ -517,12 +542,18 @@ sp_msinterrupt_routine(virtio_sp_dev_ext_t *dev_ext, ULONG  msg_id)
             /* The config vector has no queue, so msg_id - 1 is not valid. */
             RPRINTK(DPRTL_ON, ("%s %s: config change, msg_id 0x%x\n",
                                VIRTIO_SP_DRIVER_NAME, __func__, msg_id));
-            virtio_sp_get_device_config(dev_ext);
-            SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
+            virtio_sp_config_changed(dev_ext);
             return TRUE;
         }
         virtio_sp_int_complete_cmd(dev_ext, 0, msg_id - 1, int_serviced);
     } else {
+#ifdef VIRTIO_BLK_DRIVER
+        /* Config changes share the single vector with the queues. */
+        if (virtio_device_read_isr_status(&dev_ext->vdev)
+                & VIRTIO_PCI_ISR_CONFIG) {
+            virtio_sp_config_changed(dev_ext);
+        }
+#endif
         for (i = 0; i < dev_ext->num_queues + VIRTIO_SCSI_QUEUE_REQUEST; i++) {
             virtio_sp_int_complete_cmd(dev_ext, 0, i, int_serviced);
         }
