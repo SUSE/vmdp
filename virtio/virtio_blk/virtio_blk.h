@@ -281,9 +281,10 @@ typedef struct _virtio_sp_dev_ext {
     ULONG           num_affinity;
     KSPIN_LOCK      *requestq_lock;
     /* Set under every requestq_lock while the bus reset rebuilds the queues. */
-    BOOLEAN         reset_in_progress;
-    /* Completions running outside requestq_lock, waited for by the reset. */
+    volatile BOOLEAN reset_in_progress;
+    /* Completions and StartIo calls in progress, waited for by the reset. */
     volatile LONG   completions_busy;
+    volatile LONG   starts_busy;
     BOOLEAN         msi_enabled;
     BOOLEAN         msix_uses_one_vector;
     BOOLEAN         indirect;

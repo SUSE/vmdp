@@ -31,8 +31,36 @@
 static ULONG g_no_work;
 #endif
 
+static BOOLEAN
+sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb);
+
 BOOLEAN
 sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
+{
+#ifdef IS_STORPORT
+    BOOLEAN ret;
+
+    /*
+     * With concurrent channels StorPort does not hold the StartIo lock here,
+     * so the bus reset waits for StartIo calls already running before it
+     * completes the outstanding requests.  The increment orders the read.
+     */
+    InterlockedIncrement(&dev_ext->starts_busy);
+    if (dev_ext->reset_in_progress) {
+        /* Left outstanding: the bus reset completes it. */
+        InterlockedDecrement(&dev_ext->starts_busy);
+        return TRUE;
+    }
+    ret = sp_do_start_io(dev_ext, Srb);
+    InterlockedDecrement(&dev_ext->starts_busy);
+    return ret;
+#else
+    return sp_do_start_io(dev_ext, Srb);
+#endif
+}
+
+static BOOLEAN
+sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
 {
     uint32_t i;
     BOOLEAN do_status;
@@ -522,6 +550,7 @@ sp_reset_bus(virtio_sp_dev_ext_t *dev_ext, ULONG PathId)
     {
         KLOCK_QUEUE_HANDLE lh;
         ULONG i;
+        BOOLEAN reset_ok;
 
         /*
          * StorPort calls the bus reset after a request timed out.  The miniport
@@ -531,9 +560,9 @@ sp_reset_bus(virtio_sp_dev_ext_t *dev_ext, ULONG PathId)
          * 1. Complete what the device already finished (lost interrupt).
          * 2. Reset the device so that it releases the remaining descriptors.
          * 3. Complete everything still outstanding with SRB_STATUS_BUS_RESET.
-         * shortcut: a request submitted on another channel between steps 3
-         * and the flag clear stays outstanding until the next timeout; StorPort
-         * pauses new I/O during a reset, so this is not expected to happen.
+         * shortcut: a StartIo dispatched between step 3 and the flag clear
+         * stays outstanding until the next timeout; StorPort holds new I/O
+         * during a reset, so this is not expected to happen.
          */
         for (i = 0; i < dev_ext->num_queues; i++) {
             virtio_sp_complete_cmd(dev_ext, 1, i, TRUE);
@@ -549,20 +578,31 @@ sp_reset_bus(virtio_sp_dev_ext_t *dev_ext, ULONG PathId)
             dev_ext->reset_in_progress = TRUE;
             KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
         }
-        while (InterlockedCompareExchange(&dev_ext->completions_busy, 0, 0)) {
+        while (InterlockedCompareExchange(&dev_ext->completions_busy, 0, 0)
+               || InterlockedCompareExchange(&dev_ext->starts_busy, 0, 0)) {
             YieldProcessor();
         }
-        if (virtio_sp_reset_device(dev_ext) == FALSE) {
-            PRINTK(("%s %s: device reset failed\n",
-                    VIRTIO_SP_DRIVER_NAME, __func__));
-        }
+        reset_ok = virtio_sp_reset_device(dev_ext);
         StorPortCompleteRequest(dev_ext, (UCHAR)PathId, SP_UNTAGGED,
                                 SP_UNTAGGED, SRB_STATUS_BUS_RESET);
-        for (i = 0; i < dev_ext->num_queues; i++) {
-            KeAcquireInStackQueuedSpinLockAtDpcLevel(
-                &dev_ext->requestq_lock[i], &lh);
-            dev_ext->reset_in_progress = FALSE;
-            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+        if (reset_ok == FALSE) {
+            /* Stay gated: the next timeout retries the reset. */
+            PRINTK(("%s %s: device reset failed\n",
+                    VIRTIO_SP_DRIVER_NAME, __func__));
+        } else {
+            for (i = 0; i < dev_ext->num_queues; i++) {
+                KeAcquireInStackQueuedSpinLockAtDpcLevel(
+                    &dev_ext->requestq_lock[i], &lh);
+                dev_ext->reset_in_progress = FALSE;
+                KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            }
+            /*
+             * An interrupt taken while gated left its queue masked: run one
+             * normal completion pass, which re-enables it.
+             */
+            for (i = 0; i < dev_ext->num_queues; i++) {
+                virtio_sp_complete_cmd(dev_ext, 1, i, FALSE);
+            }
         }
     }
 #endif
