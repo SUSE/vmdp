@@ -194,6 +194,10 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
             Srb->SrbStatus = virtio_blk_mode_sense(dev_ext, Srb);
             break;
 
+        case SCSIOP_MODE_SELECT:
+            Srb->SrbStatus = virtio_blk_mode_select(dev_ext, Srb);
+            break;
+
         case SCSIOP_REPORT_LUNS: {
             uint8_t *data;
 
@@ -487,8 +491,7 @@ sp_build_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
             dev_ext, NULL, &srb_ext->vbr.status, &len);
         srb_ext->sg[el].phys_addr = pa.QuadPart;
         srb_ext->sg[el].len = sizeof(srb_ext->vbr.status);
-        srb_ext->force_unit_access = virtio_is_feature_enabled(
-            dev_ext->features, VIRTIO_BLK_F_FLUSH)
+        srb_ext->force_unit_access = dev_ext->writeback_cache
                 ? (cdb->CDB10.ForceUnitAccess == 1)
                 : FALSE;
 #ifdef DBG

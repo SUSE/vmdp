@@ -276,6 +276,7 @@ typedef struct _virtio_sp_dev_ext {
     BOOLEAN         msix_uses_one_vector;
     BOOLEAN         indirect;
     BOOLEAN         b_use_packed_rings;
+    BOOLEAN         writeback_cache;
 
     vbif_info_t     info;
     uint32_t        num_phys_breaks;
@@ -303,6 +304,8 @@ void virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext,
     PSCSI_REQUEST_BLOCK srb);
 UCHAR virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext,
     PSCSI_REQUEST_BLOCK srb);
+UCHAR virtio_blk_mode_select(virtio_sp_dev_ext_t *dev_ext,
+                             PSCSI_REQUEST_BLOCK srb);
 uint64_t virtio_blk_get_lba(virtio_sp_dev_ext_t *dev_ext,
     PSCSI_REQUEST_BLOCK srb);
 BOOLEAN virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext,
