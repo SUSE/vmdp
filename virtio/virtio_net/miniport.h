@@ -1317,6 +1317,7 @@ BOOLEAN vnif_should_exit_txrx_dpc(PVNIF_ADAPTER adapter, ULONG txrx_ind,
 void vnif_txrx_interrupt_dpc(PVNIF_ADAPTER adapter, ULONG txrx_ind,
                              UINT path_id, UINT max_nbls_to_indicate);
 void vnif_call_txrx_interrupt_dpc(PVNIF_ADAPTER adapter);
+void vnif_kick_paths(PVNIF_ADAPTER adapter);
 KDEFERRED_ROUTINE vnif_rx_path_dpc;
 NDIS_STATUS vnif_setup_rx_path_dpc(PVNIF_ADAPTER adapter);
 UINT vnif_collapse_rx(PVNIF_ADAPTER adapter, RCB *rcb);

@@ -94,34 +94,15 @@ vnif_report_link_status(PVNIF_ADAPTER adapter)
     if (link_up != !VNIF_TEST_FLAG(adapter, VNF_ADAPTER_NO_LINK)) {
         if (link_up) {
             VNIF_CLEAR_FLAG(adapter, VNF_ADAPTER_NO_LINK);
-#if NDIS_SUPPORT_NDIS685
-            /*
-             * While the link was down, interrupts masked their queue without
-             * requesting the poll and the TX drain left queued sends in
-             * send_wait_queue: request both polls now, the TX poll drains
-             * the queue even when no completion is pending.
-             */
-            if (adapter->b_use_ndis_poll == TRUE && VNIF_IS_READY(adapter)) {
-                UINT i;
-
-                for (i = 0; i < adapter->num_paths; i++) {
-                    if (adapter->path[i].rx_poll_context.nph != NULL) {
-                        NdisRequestPoll(adapter->path[i].rx_poll_context.nph,
-                                        NULL);
-                    }
-                    if (adapter->path[i].tx_poll_context.nph != NULL) {
-                        NdisRequestPoll(adapter->path[i].tx_poll_context.nph,
-                                        NULL);
-                    }
-                }
-            }
-#endif
         } else {
             VNIF_SET_FLAG(adapter, VNF_ADAPTER_NO_LINK);
         }
 
         DPRINTK(DPRTL_ON, ("%s: indicate status %x.\n", __func__, link_up));
         VNIFIndicateLinkStatus(adapter, link_up);
+        if (link_up && VNIF_IS_READY(adapter)) {
+            vnif_kick_paths(adapter);
+        }
     }
     if (virtio_is_feature_enabled(adapter->u.v.features,
                                   VIRTIO_NET_F_GUEST_ANNOUNCE)
