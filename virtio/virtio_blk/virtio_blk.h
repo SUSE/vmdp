@@ -294,6 +294,9 @@ typedef struct _virtio_sp_dev_ext {
     uint32_t        num_phys_breaks;
     uint32_t        max_xfer_len;
     CHAR            sn[VIRTIO_BLK_SERIAL_STRLEN];
+    BOOLEAN         sn_ok;
+    ULONG           bus_number;
+    ULONG           slot_number;
 #ifdef DBG
     uint32_t        sp_locks;
     uint32_t        cpu_locks;

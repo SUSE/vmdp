@@ -830,6 +830,11 @@ virtio_sp_virtio_dev_init(virtio_sp_dev_ext_t *dev_ext,
     pPciConf = (PPCI_COMMON_CONFIG)dev_ext->pci_cfg_buf;
     pPciComHeader = (PPCI_COMMON_HEADER)dev_ext->pci_cfg_buf;
 
+#ifdef VIRTIO_BLK_DRIVER
+    dev_ext->bus_number = config_info->SystemIoBusNumber;
+    dev_ext->slot_number = config_info->SlotNumber;
+#endif
+
     pci_cfg_len = SP_GET_BUS_DATA(dev_ext,
                                      PCIConfiguration,
                                      config_info->SystemIoBusNumber,
