@@ -1148,6 +1148,9 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
     ULONG num_queues;
     ULONG i;
     uint16_t num;
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+    uint32_t qdepth;
+#endif
 
 
     virtio_sp_init_num_queues(dev_ext, &num_queues);
@@ -1161,6 +1164,7 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
     total_event_node_size = 0;
     total_dpc_size = 0;
     total_pmsg_size = 0;
+    num = 0;
 #ifdef VIRTIO_SCSI_DRIVER
     total_srb_ext_size = ROUND_TO_CACHE_LINES(sizeof(vscsi_srb_ext_t));
     total_event_node_size = ROUND_TO_CACHE_LINES(
@@ -1183,6 +1187,21 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                            VIRTIO_SP_DRIVER_NAME, __func__,
                            num, rsize, total_vring_size, qsize, total_vq_size));
     }
+
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+    /*
+     * Tell StorPort the real capacity, every queue included: left unset it
+     * throttles each LUN far below it (same fix as virtio-win viostor).
+     * Same per-queue depth as virtio_sp_initialize() computes later.
+     */
+    qdepth = dev_ext->indirect ? num : num / VIRTIO_SP_MAX_SGL_ELEMENTS;
+    qdepth = min(qdepth, dev_ext->queue_depth);
+    if (qdepth != 0) {
+        config_info->MaxIOsPerLun = qdepth * num_queues;
+        config_info->InitialLunQueueDepth = config_info->MaxIOsPerLun;
+        config_info->MaxNumberOfIO = config_info->MaxIOsPerLun;
+    }
+#endif
 
 #ifdef USE_STORPORT_DPC
     total_dpc_size = sizeof(STOR_DPC) * max_queues;

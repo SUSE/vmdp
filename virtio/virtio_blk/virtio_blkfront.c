@@ -492,7 +492,12 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
     }
 
     if (dev_ext->queue_depth) {
-        SP_SET_QUEUE_DEPTH(dev_ext, srb);
+#ifdef IS_STORPORT
+        /* Depth of all queues: one queue's depth throttles multi-queue. */
+        StorPortSetDeviceQueueDepth(dev_ext, srb->PathId, srb->TargetId,
+                                    srb->Lun,
+                                    dev_ext->queue_depth * dev_ext->num_queues);
+#endif
     }
 }
 
