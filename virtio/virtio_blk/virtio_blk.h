@@ -280,6 +280,10 @@ typedef struct _virtio_sp_dev_ext {
 #endif
     ULONG           num_affinity;
     KSPIN_LOCK      *requestq_lock;
+    /* Set under every requestq_lock while the bus reset rebuilds the queues. */
+    BOOLEAN         reset_in_progress;
+    /* Completions running outside requestq_lock, waited for by the reset. */
+    volatile LONG   completions_busy;
     BOOLEAN         msi_enabled;
     BOOLEAN         msix_uses_one_vector;
     BOOLEAN         indirect;
@@ -289,9 +293,6 @@ typedef struct _virtio_sp_dev_ext {
     uint32_t        num_phys_breaks;
     uint32_t        max_xfer_len;
     CHAR            sn[VIRTIO_BLK_SERIAL_STRLEN];
-#if (NTDDI_VERSION >= NTDDI_WIN8)
-    virtio_blk_discard_write_zeroes_t blk_discard[VIRTIO_BLK_MAX_DISCARD];
-#endif
 #ifdef DBG
     uint32_t        sp_locks;
     uint32_t        cpu_locks;
