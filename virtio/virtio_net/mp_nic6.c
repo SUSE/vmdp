@@ -2416,13 +2416,18 @@ VNIFFreeQueuedSendPackets(PVNIF_ADAPTER adapter, NDIS_STATUS status)
 
             }
         }
+        /* The head of the queue may have been the NBL being sent. */
+        adapter->path[i].sending_nbl = NULL;
 
         NdisReleaseSpinLock(&adapter->path[i].tx_path_lock);
         if (nb_list_to_complete != NULL) {
             NdisMSendNetBufferListsComplete(
                 adapter->AdapterHandle,
                 nb_list_to_complete,
-                (ULONG)NDIS_STATUS_SEND_ABORTED);
+                KeGetCurrentIrql() == DISPATCH_LEVEL
+                    ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
+            nb_list_to_complete = NULL;
+            last_nb_list = NULL;
         }
     }
 

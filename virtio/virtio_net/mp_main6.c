@@ -217,6 +217,8 @@ MPPause(IN NDIS_HANDLE MiniportAdapterContext,
     VNIF_SET_FLAG(adapter, VNF_ADAPTER_PAUSING);
 
     VNIFQuiesce(adapter);
+    /* A paused miniport must not own send NBLs: return the queued ones. */
+    VNIFFreeQueuedSendPackets(adapter, NDIS_STATUS_PAUSED);
 
     VNIF_SET_FLAG(adapter, VNF_ADAPTER_PAUSED);
     VNIF_CLEAR_FLAG(adapter, VNF_ADAPTER_PAUSING);
