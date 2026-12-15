@@ -659,7 +659,10 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
     if (dev_ext->reset_in_progress) {
-        /* Left outstanding: the bus reset completes it. */
+        /*
+         * Only the FUA re-flush from the completion path gets here, StartIo
+         * is gated: left outstanding, the bus reset completes it.
+         */
         KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
         return TRUE;
     }
@@ -772,11 +775,6 @@ virtio_blk_do_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext->sg[2].len = sizeof(srb_ext->vbr.status);
 
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
-    if (dev_ext->reset_in_progress) {
-        /* Left outstanding: the bus reset completes it. */
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
-        return TRUE;
-    }
     if (dev_ext->indirect) {
         pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
         num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
@@ -941,11 +939,6 @@ virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     }
 
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
-    if (dev_ext->reset_in_progress) {
-        /* Left outstanding: the bus reset completes it. */
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
-        return TRUE;
-    }
     if (dev_ext->indirect) {
         pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
         num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
