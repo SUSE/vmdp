@@ -215,10 +215,14 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                                 VIRTIO_SP_DRIVER_NAME));
             Srb->SrbStatus = SRB_STATUS_PENDING;
             Srb->ScsiStatus = SCSISTAT_GOOD;
-            do_status = virtio_blk_do_flush(dev_ext, Srb);
+            do_status = virtio_blk_do_flush(dev_ext, Srb,
+                virtio_sp_get_queue_index(dev_ext, Srb));
 #ifdef IS_STORPORT
             if (do_status == FALSE) {
-                Srb->SrbStatus = SRB_STATUS_ERROR;
+                /* SRB_STATUS_BUSY when all request queues are full. */
+                if (Srb->SrbStatus == SRB_STATUS_PENDING) {
+                    Srb->SrbStatus = SRB_STATUS_ERROR;
+                }
                 PRINTK(("%s: SYNCHRONIZE_CACHE flush fail\n",
                         VIRTIO_SP_DRIVER_NAME));
                 break;
@@ -240,7 +244,13 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
             Srb->ScsiStatus = SCSISTAT_GOOD;
             do_status = virtio_blk_do_unmap(dev_ext, Srb);
             if (do_status == FALSE) {
-                Srb->SrbStatus = SRB_STATUS_ERROR;
+                /*
+                 * Keep SRB_STATUS_INVALID_REQUEST for a bad unmap list and
+                 * SRB_STATUS_BUSY when all request queues are full.
+                 */
+                if (Srb->SrbStatus == SRB_STATUS_PENDING) {
+                    Srb->SrbStatus = SRB_STATUS_ERROR;
+                }
                 PRINTK(("%s: SCSIOP_UNMAP failed\n",
                         VIRTIO_SP_DRIVER_NAME));
                 break;
@@ -284,10 +294,13 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
         /* SrbStatus set when complete. */
         Srb->SrbStatus = SRB_STATUS_PENDING;
         Srb->ScsiStatus = SCSISTAT_GOOD;
-        do_status = virtio_blk_do_flush(dev_ext, Srb);
+        do_status = virtio_blk_do_flush(dev_ext, Srb,
+            virtio_sp_get_queue_index(dev_ext, Srb));
 #ifdef IS_STORPORT
         if (do_status == FALSE) {
-            Srb->SrbStatus = SRB_STATUS_ERROR;
+            if (Srb->SrbStatus == SRB_STATUS_PENDING) {
+                Srb->SrbStatus = SRB_STATUS_ERROR;
+            }
             break;
         }
         return TRUE;
@@ -587,8 +600,15 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                 srb_ext->force_unit_access = FALSE;
                 srb->SrbStatus = SRB_STATUS_PENDING;
                 DPRINTK(DPRTL_PWR, ("Flush doing another flush on %d\n", qidx));
-                if (virtio_blk_do_flush(dev_ext, srb) == FALSE) {
-                    srb->SrbStatus = SRB_STATUS_ERROR;
+                /*
+                 * Start with the queue the write completed on; it has a free
+                 * slot.  If every queue is full the write completes with
+                 * SRB_STATUS_BUSY and StorPort retries it.
+                 */
+                if (virtio_blk_do_flush(dev_ext, srb, qidx) == FALSE) {
+                    if (srb->SrbStatus == SRB_STATUS_PENDING) {
+                        srb->SrbStatus = SRB_STATUS_ERROR;
+                    }
                     SP_COMPLETE_SRB(dev_ext, srb);
                 }
             } else {

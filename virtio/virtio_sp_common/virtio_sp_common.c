@@ -1177,6 +1177,12 @@ virtio_sp_init_num_queues(virtio_sp_dev_ext_t *dev_ext, ULONG *max_queues)
  * Tell StorPort how many requests the device can take: the per queue depth
  * (same rule as virtio_sp_initialize) times the number of request queues.
  * Without this StorPort uses its small default and throttles the device.
+ *
+ * This runs in HwFindAdapter, before the MSI-X vectors are known.  If
+ * virtio_sp_find_vq() later finds too few vectors and drops to one request
+ * queue, StorPort can send more requests than that queue holds; they are then
+ * completed with SRB_STATUS_BUSY and retried, not failed.  The per LUN depth
+ * set at INQUIRY uses the final queue count.
  */
 static void
 virtio_sp_set_io_capacity(virtio_sp_dev_ext_t *dev_ext,
@@ -1223,7 +1229,8 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
     ULONG num_queues;
     ULONG i;
     uint16_t num;
-#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
+    && (NTDDI_VERSION >= NTDDI_WIN8)
     uint16_t req_q_num = 0;
 #endif
 
@@ -1255,7 +1262,8 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                     VIRTIO_SP_DRIVER_NAME, __func__));
             return SP_RETURN_ERROR;
         }
-#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT
+#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
+    && (NTDDI_VERSION >= NTDDI_WIN8)
         if (i == VIRTIO_SCSI_QUEUE_REQUEST) {
             req_q_num = num;
         }
