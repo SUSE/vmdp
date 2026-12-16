@@ -31,8 +31,36 @@
 static ULONG g_no_work;
 #endif
 
+static BOOLEAN
+sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb);
+
 BOOLEAN
 sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
+{
+#ifdef IS_STORPORT
+    BOOLEAN ret;
+
+    /*
+     * With concurrent channels StorPort does not hold the StartIo lock here,
+     * so the bus reset waits for StartIo calls already running before it
+     * completes the outstanding requests.  The increment orders the read.
+     */
+    InterlockedIncrement(&dev_ext->starts_busy);
+    if (dev_ext->reset_in_progress) {
+        /* Left outstanding: the bus reset completes it. */
+        InterlockedDecrement(&dev_ext->starts_busy);
+        return TRUE;
+    }
+    ret = sp_do_start_io(dev_ext, Srb);
+    InterlockedDecrement(&dev_ext->starts_busy);
+    return ret;
+#else
+    return sp_do_start_io(dev_ext, Srb);
+#endif
+}
+
+static BOOLEAN
+sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
 {
     uint32_t i;
     BOOLEAN do_status;
@@ -530,6 +558,66 @@ sp_reset_bus(virtio_sp_dev_ext_t *dev_ext, ULONG PathId)
 
     RPRINTK(DPRTL_ON, ("%s %s: In\n", VIRTIO_SP_DRIVER_NAME, __func__));
     VBIF_SET_FLAG(dev_ext->sp_locks, (BLK_RBUS_L | BLK_SIO_L));
+#ifdef IS_STORPORT
+    {
+        KLOCK_QUEUE_HANDLE lh;
+        ULONG i;
+        BOOLEAN reset_ok;
+
+        /*
+         * StorPort calls the bus reset after a request timed out.  The miniport
+         * must hand back every outstanding request, otherwise a request the
+         * device never completes stays outstanding forever (shutdown blocked
+         * in NtfsWaitOnIo, Driver Verifier bugcheck 0xC4/0x115).
+         * 1. Complete what the device already finished (lost interrupt).
+         * 2. Reset the device so that it releases the remaining descriptors.
+         * 3. Complete everything still outstanding with SRB_STATUS_BUS_RESET.
+         * shortcut: a StartIo dispatched between step 3 and the flag clear
+         * stays outstanding until the next timeout; StorPort holds new I/O
+         * during a reset, so this is not expected to happen.
+         */
+        for (i = 0; i < dev_ext->num_queues; i++) {
+            virtio_sp_complete_cmd(dev_ext, 1, i, TRUE);
+        }
+        /*
+         * Keep the completion paths and the submit paths off the queues
+         * while they are rebuilt, and let completions already past the lock
+         * finish so that no request is completed twice.
+         */
+        for (i = 0; i < dev_ext->num_queues; i++) {
+            KeAcquireInStackQueuedSpinLockAtDpcLevel(
+                &dev_ext->requestq_lock[i], &lh);
+            dev_ext->reset_in_progress = TRUE;
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+        }
+        while (InterlockedCompareExchange(&dev_ext->completions_busy, 0, 0)
+               || InterlockedCompareExchange(&dev_ext->starts_busy, 0, 0)) {
+            YieldProcessor();
+        }
+        reset_ok = virtio_sp_reset_device(dev_ext);
+        StorPortCompleteRequest(dev_ext, (UCHAR)PathId, SP_UNTAGGED,
+                                SP_UNTAGGED, SRB_STATUS_BUS_RESET);
+        if (reset_ok == FALSE) {
+            /* Stay gated: the next timeout retries the reset. */
+            PRINTK(("%s %s: device reset failed\n",
+                    VIRTIO_SP_DRIVER_NAME, __func__));
+        } else {
+            for (i = 0; i < dev_ext->num_queues; i++) {
+                KeAcquireInStackQueuedSpinLockAtDpcLevel(
+                    &dev_ext->requestq_lock[i], &lh);
+                dev_ext->reset_in_progress = FALSE;
+                KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            }
+            /*
+             * An interrupt taken while gated left its queue masked: run one
+             * normal completion pass, which re-enables it.
+             */
+            for (i = 0; i < dev_ext->num_queues; i++) {
+                virtio_sp_complete_cmd(dev_ext, 1, i, FALSE);
+            }
+        }
+    }
+#endif
     SP_NEXT_REQUEST(NextRequest, dev_ext);
     VBIF_CLEAR_FLAG(dev_ext->sp_locks, (BLK_RBUS_L | BLK_SIO_L));
     RPRINTK(DPRTL_ON, ("%s %s: Out\n", VIRTIO_SP_DRIVER_NAME, __func__));
@@ -548,6 +636,7 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
     LIST_ENTRY srb_complete_list;
     KLOCK_QUEUE_HANDLE lh;
     unsigned int len;
+    BOOLEAN busy = FALSE;
 
     DPRINTK(DPRTL_INT | DPRTL_PWR, ("%s %s: qidx %d\n",
                         VIRTIO_SP_DRIVER_NAME, __func__, qidx));
@@ -560,6 +649,13 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
         DPRINTK(DPRTL_PWR, ("  checking for work on %d\n", qidx));
         KeAcquireInStackQueuedSpinLockAtDpcLevel(
             &dev_ext->requestq_lock[qidx], &lh);
+        if (dev_ext->reset_in_progress) {
+            /* The bus reset owns the queues and completes their requests. */
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            return TRUE;
+        }
+        InterlockedIncrement(&dev_ext->completions_busy);
+        busy = TRUE;
         while ((vbr = vq_get_buf(dev_ext->vq[qidx], &len)) != NULL) {
             InsertTailList(&srb_complete_list, &vbr->list_entry);
         }
@@ -637,6 +733,9 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
         }
     }
 #endif
+    if (busy) {
+        InterlockedDecrement(&dev_ext->completions_busy);
+    }
     DPRINTK(DPRTL_PWR, ("%s %s: out qidx %d\n",
                         VIRTIO_SP_DRIVER_NAME, __func__, qidx));
     return TRUE;
