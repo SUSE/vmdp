@@ -660,11 +660,14 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
     if (dev_ext->reset_in_progress) {
         /*
-         * Only the FUA re-flush from the completion path gets here, StartIo
-         * is gated: left outstanding, the bus reset completes it.
+         * Only the FUA re-flush of a completion that was already running
+         * gets here, StartIo is gated.  The bus reset only completes the
+         * requests it finds in the queues, so the caller completes this one
+         * with SRB_STATUS_BUS_RESET.
          */
         KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
-        return TRUE;
+        srb->SrbStatus = SRB_STATUS_BUS_RESET;
+        return FALSE;
     }
 
     DPRINTK(DPRTL_PWR, ("%s: srb %p qidx %d\n", __func__, srb, qidx));
