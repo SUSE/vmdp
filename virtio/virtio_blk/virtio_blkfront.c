@@ -84,8 +84,6 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
     } else {
         dev_ext->num_phys_breaks = DEFAULT_MAX_PHYS_SEGS;
     }
-
-    dev_ext->num_queues = dev_ext->info.num_queues;
 }
 
 void

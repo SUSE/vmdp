@@ -175,6 +175,16 @@ sp_find_adapter(
 
     virtio_sp_get_device_config(dev_ext);
 
+    /*
+     * Take the device's queue count once, here.  The virtqueues, locks and
+     * DPCs are sized from it, so config changes must not update it.
+     */
+#ifdef VIRTIO_BLK_DRIVER
+    dev_ext->num_queues = dev_ext->info.num_queues;
+#else
+    dev_ext->num_queues = dev_ext->scsi_config.num_queues;
+#endif
+
     virtio_sp_init_config_info(dev_ext, config_info);
 
     if (virtio_sp_get_uncached_size_offsets(dev_ext, config_info)
@@ -451,20 +461,15 @@ sp_adapter_control(
 
 /*
  * Device configuration change (e.g. online resize): re-read the config and
- * tell StorPort to rescan.  The virtqueues, their locks and DPCs were sized
- * for dev_ext->num_queues at initialization, so a config change must not
- * change it: virtio_sp_get_device_config() sets it back to the device's
- * queue count, which can be larger than the number of queues set up.
+ * tell StorPort to rescan.  virtio_sp_get_device_config() does not change
+ * dev_ext->num_queues, which is set once in sp_find_adapter().
  */
 static void
 virtio_sp_config_changed(virtio_sp_dev_ext_t *dev_ext)
 {
-    ULONG num_queues = dev_ext->num_queues;
-
     RPRINTK(DPRTL_ON, ("%s %s: config change\n",
                        VIRTIO_SP_DRIVER_NAME, __func__));
     virtio_sp_get_device_config(dev_ext);
-    dev_ext->num_queues = num_queues;
     SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
 }
 
@@ -1388,6 +1393,20 @@ virtio_sp_find_vq(virtio_sp_dev_ext_t *dev_ext)
             return SP_RETURN_ERROR;
         }
     }
+#ifdef VIRTIO_BLK_DRIVER
+    else if (dev_ext->msi_enabled) {
+        /*
+         * One vector shared by the queues and config changes.  Without a
+         * config vector the device does not interrupt on a config change,
+         * so it would only be seen at the next request completion.
+         */
+        msix_vector = VIRTIO_DEVICE_SET_CONFIG_VECTOR(
+            &dev_ext->vdev, VIRTIO_BLK_MSIX_CONFIG_VECTOR);
+        if (msix_vector == VIRTIO_MSI_NO_VECTOR) {
+            PRINTK(("	Shared vector: no config vector\n"));
+        }
+    }
+#endif
 #endif
 
     roffset = 0;
