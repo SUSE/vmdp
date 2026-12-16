@@ -111,9 +111,17 @@ function Get-PvDriverInfo {
 function Get-StorageEvents {
     # Warnings and errors from the storage stack in the System log since $Since.
     # storport/pvvx 129 = reset issued, 153 = request retried, disk 7/51/157, Ntfs 55/98/140.
+    # 'disk' events name the disk ("... for Disk 3 ..."); only those for disks on a VMDP driver count, so a
+    # retry on e.g. the SATA cloud-init disk is not blamed on pvvxblk/pvvxscsi.
     param([Parameter(Mandatory)][datetime]$Since)
+    $pv = @(Get-Disk | Where-Object { $_.FriendlyName -like 'SUSE*' -or $_.FriendlyName -like '*VirtIo*' } | ForEach-Object Number)
+    $boot = @(Get-Disk | Where-Object IsBoot | ForEach-Object Number)
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $Since; Level = 1, 2, 3 } -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProviderName -match '^(disk|Ntfs|Microsoft-Windows-Ntfs|storport|Microsoft-Windows-StorPort|pvvxblk|pvvxscsi|volmgr|partmgr)$' }
+        Where-Object { $_.ProviderName -match '^(disk|Ntfs|Microsoft-Windows-Ntfs|storport|Microsoft-Windows-StorPort|pvvxblk|pvvxscsi|volmgr|partmgr)$' } |
+        Where-Object {
+            if ($_.ProviderName -ne 'disk' -or $_.Message -notmatch 'Disk (\d+)') { return $true }
+            $n = [int]$Matches[1]; ($pv -contains $n) -or ($boot -contains $n)
+        }
 }
 
 function Format-Event {

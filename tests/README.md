@@ -165,9 +165,8 @@ To put the original driver back: `ssh ... powershell -File C:\vmdp-tests\Install
 ### Requirements
 
 - **Cluster:** SUSE Virtualization (Harvester) or another KubeVirt cluster. Validated on SUSE
-  Virtualization v1.10.0-rc4 (KubeVirt 1.9.1): functional, pause, power-loss, freeze. The `migrate`
-  command has not been run through this runner yet (the same migration loop was run by hand on a
-  3-node cluster).
+  Virtualization v1.10.0-rc4 (KubeVirt 1.9.1): functional, pause, reset, power-loss, freeze, and migrate
+  on a 3-node cluster.
 - **Workstation:** `kubectl` and `virtctl` matching the cluster, `python3`, `ssh`/`scp`, and
   `KUBECONFIG` set explicitly to the cluster. Permissions: create PVCs, DataVolumes, VMs and VMI
   migrations in the namespace, port-forward to VMIs (SSH), exec into virt-launcher pods (power-loss, reset and freeze read or signal
