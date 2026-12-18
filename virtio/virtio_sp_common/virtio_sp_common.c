@@ -175,6 +175,16 @@ sp_find_adapter(
 
     virtio_sp_get_device_config(dev_ext);
 
+    /*
+     * Take the device's queue count once, here.  The virtqueues, locks and
+     * DPCs are sized from it, so config changes must not update it.
+     */
+#ifdef VIRTIO_BLK_DRIVER
+    dev_ext->num_queues = dev_ext->info.num_queues;
+#else
+    dev_ext->num_queues = dev_ext->scsi_config.num_queues;
+#endif
+
     virtio_sp_init_config_info(dev_ext, config_info);
 
     if (virtio_sp_get_uncached_size_offsets(dev_ext, config_info)
@@ -449,6 +459,20 @@ sp_adapter_control(
     return status;
 }
 
+/*
+ * Device configuration change (e.g. online resize): re-read the config and
+ * tell StorPort to rescan.  virtio_sp_get_device_config() does not change
+ * dev_ext->num_queues, which is set once in sp_find_adapter().
+ */
+static void
+virtio_sp_config_changed(virtio_sp_dev_ext_t *dev_ext)
+{
+    RPRINTK(DPRTL_ON, ("%s %s: config change\n",
+                       VIRTIO_SP_DRIVER_NAME, __func__));
+    virtio_sp_get_device_config(dev_ext);
+    SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
+}
+
 BOOLEAN
 sp_interrupt(virtio_sp_dev_ext_t *dev_ext)
 {
@@ -471,6 +495,12 @@ sp_interrupt(virtio_sp_dev_ext_t *dev_ext)
     reason = virtio_device_read_isr_status(&dev_ext->vdev);
     DPRINTK(DPRTL_INT, ("%s %s: isr reason %d\n",
                         VIRTIO_SP_DRIVER_NAME, __func__, reason));
+#ifdef VIRTIO_BLK_DRIVER
+    if (reason & VIRTIO_PCI_ISR_CONFIG) {
+        virtio_sp_config_changed(dev_ext);
+        int_serviced = TRUE;
+    }
+#endif
     if (reason > 0
             || (dev_ext->op_mode & (OP_MODE_HIBERNATE | OP_MODE_CRASHDUMP))) {
 
@@ -517,12 +547,18 @@ sp_msinterrupt_routine(virtio_sp_dev_ext_t *dev_ext, ULONG  msg_id)
             /* The config vector has no queue, so msg_id - 1 is not valid. */
             RPRINTK(DPRTL_ON, ("%s %s: config change, msg_id 0x%x\n",
                                VIRTIO_SP_DRIVER_NAME, __func__, msg_id));
-            virtio_sp_get_device_config(dev_ext);
-            SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
+            virtio_sp_config_changed(dev_ext);
             return TRUE;
         }
         virtio_sp_int_complete_cmd(dev_ext, 0, msg_id - 1, int_serviced);
     } else {
+#ifdef VIRTIO_BLK_DRIVER
+        /* Config changes share the single vector with the queues. */
+        if (virtio_device_read_isr_status(&dev_ext->vdev)
+                & VIRTIO_PCI_ISR_CONFIG) {
+            virtio_sp_config_changed(dev_ext);
+        }
+#endif
         for (i = 0; i < dev_ext->num_queues + VIRTIO_SCSI_QUEUE_REQUEST; i++) {
             virtio_sp_int_complete_cmd(dev_ext, 0, i, int_serviced);
         }
@@ -1366,6 +1402,20 @@ virtio_sp_find_vq(virtio_sp_dev_ext_t *dev_ext)
             return SP_RETURN_ERROR;
         }
     }
+#ifdef VIRTIO_BLK_DRIVER
+    else if (dev_ext->msi_enabled) {
+        /*
+         * One vector shared by the queues and config changes.  Without a
+         * config vector the device does not interrupt on a config change,
+         * so it would only be seen at the next request completion.
+         */
+        msix_vector = VIRTIO_DEVICE_SET_CONFIG_VECTOR(
+            &dev_ext->vdev, VIRTIO_BLK_MSIX_CONFIG_VECTOR);
+        if (msix_vector == VIRTIO_MSI_NO_VECTOR) {
+            PRINTK(("	Shared vector: no config vector\n"));
+        }
+    }
+#endif
 #endif
 
     roffset = 0;
