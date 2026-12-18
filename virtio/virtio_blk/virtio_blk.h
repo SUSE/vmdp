@@ -263,6 +263,7 @@ typedef struct _virtio_sp_dev_ext {
     uint64_t        features;
     ULONG           num_queues;
     uint32_t        queue_depth;
+    volatile LONG   rr_queue_index;     /* queue choice without perf hint */
     ULONG           msi_vectors;
 
     UCHAR           pci_cfg_buf[sizeof(PCI_COMMON_CONFIG)];
@@ -322,7 +323,7 @@ UCHAR virtio_blk_mode_select(virtio_sp_dev_ext_t *dev_ext,
 uint64_t virtio_blk_get_lba(virtio_sp_dev_ext_t *dev_ext,
     PSCSI_REQUEST_BLOCK srb);
 BOOLEAN virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext,
-    SCSI_REQUEST_BLOCK *srb);
+    SCSI_REQUEST_BLOCK *srb, ULONG qidx);
 BOOLEAN virtio_blk_do_sn(virtio_sp_dev_ext_t *dev_ext,
     SCSI_REQUEST_BLOCK *srb);
 void virtio_blk_fill_sn(virtio_sp_dev_ext_t *dev_ext,
