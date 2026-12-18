@@ -538,6 +538,12 @@ sp_build_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 #endif
         break;
     default:
+        /*
+         * The SRB extension is reused.  A write-through write that failed
+         * leaves force_unit_access set, so clear it here or the completion
+         * would issue an extra flush for this request.
+         */
+        srb_ext->force_unit_access = FALSE;
         srb->SrbStatus = SRB_STATUS_SUCCESS;
         break;
     }
@@ -709,7 +715,13 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                 virtio_blk_fill_sn(dev_ext, srb);
             }
 #ifdef IS_STORPORT
-            if (srb_ext->force_unit_access == TRUE) {
+            /*
+             * FUA is emulated with a flush after the write.  The flush reuses
+             * vbr.status, so only issue it when the write succeeded, otherwise
+             * a failed write would complete with the flush's success status.
+             */
+            if (srb_ext->force_unit_access == TRUE
+                    && srb->SrbStatus == SRB_STATUS_SUCCESS) {
                 srb_ext->force_unit_access = FALSE;
                 srb->SrbStatus = SRB_STATUS_PENDING;
                 DPRINTK(DPRTL_PWR, ("Flush doing another flush on %d\n", qidx));
