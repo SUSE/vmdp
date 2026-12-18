@@ -58,6 +58,19 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
         dev_ext->info.num_queues = 1;
     }
 
+    /*
+     * With VIRTIO_BLK_F_CONFIG_WCE the device reports (and lets the guest
+     * change) the current write cache mode in the wce config field.
+     * Without it, a device that offers VIRTIO_BLK_F_FLUSH has a writeback
+     * cache and one that does not is writethrough.
+     */
+    if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_CONFIG_WCE)) {
+        dev_ext->writeback_cache = dev_ext->info.wce ? TRUE : FALSE;
+    } else {
+        dev_ext->writeback_cache =
+            IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH) ? TRUE : FALSE;
+    }
+
 #if (NTDDI_VERSION >= NTDDI_WIN8)
     if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD)) {
         dev_ext->info.discard_sector_alignment =
@@ -185,6 +198,12 @@ void virtio_sp_enable_features(virtio_sp_dev_ext_t *dev_ext)
     if (virtio_is_feature_enabled(dev_ext->features, VIRTIO_BLK_F_FLUSH)) {
         virtio_feature_enable(guest_features, VIRTIO_BLK_F_FLUSH);
         RPRINTK(DPRTL_INIT, ("%s: enable VIRTIO_BLK_F_FLUSH\n", __func__));
+    }
+    if (virtio_is_feature_enabled(dev_ext->features,
+                                  VIRTIO_BLK_F_CONFIG_WCE)) {
+        virtio_feature_enable(guest_features, VIRTIO_BLK_F_CONFIG_WCE);
+        RPRINTK(DPRTL_INIT, ("%s: enable VIRTIO_BLK_F_CONFIG_WCE\n",
+                             __func__));
     }
     if (virtio_is_feature_enabled(dev_ext->features, VIRTIO_BLK_F_BARRIER)) {
         virtio_feature_enable(guest_features, VIRTIO_BLK_F_BARRIER);
@@ -507,6 +526,12 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 
     cdb = (PCDB)&srb->Cdb[0];
     len = srb->DataTransferLength;
+
+    /* Saved values are not supported. */
+    if (cdb->MODE_SENSE.Pc == 3) {
+        return SRB_STATUS_ERROR;
+    }
+
     if ((cdb->MODE_SENSE.PageCode == MODE_PAGE_CACHING)
             || (cdb->MODE_SENSE.PageCode == MODE_SENSE_RETURN_ALL)
             || (cdb->MODE_SENSE.PageCode == MODE_PAGE_VENDOR_SPECIFIC)) {
@@ -517,7 +542,9 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 
         header = srb->DataBuffer;
         memset(header, 0, sizeof(MODE_PARAMETER_HEADER));
-        header->DeviceSpecificParameter = MODE_DSP_FUA_SUPPORTED;
+        if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH)) {
+            header->DeviceSpecificParameter = MODE_DSP_FUA_SUPPORTED;
+        }
 
         if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_RO)) {
             header->DeviceSpecificParameter |= MODE_DSP_WRITE_PROTECT;
@@ -547,8 +574,15 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                 memset(cache_page, 0, sizeof(MODE_CACHING_PAGE));
                 cache_page->PageCode = MODE_PAGE_CACHING;
                 cache_page->PageLength = 10;
-                cache_page->WriteCacheEnable =
-                    IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH) ? 1 : 0;
+                if (cdb->MODE_SENSE.Pc == 1) {
+                    /* Changeable values: WCE only with CONFIG_WCE. */
+                    cache_page->WriteCacheEnable = IS_BIT_SET(
+                        dev_ext->features, VIRTIO_BLK_F_CONFIG_WCE) ? 1 : 0;
+                } else {
+                    /* Current values, also used as the default values. */
+                    cache_page->WriteCacheEnable =
+                        dev_ext->writeback_cache ? 1 : 0;
+                }
                 srb->DataTransferLength = sizeof(MODE_PARAMETER_HEADER) +
                     sizeof(MODE_CACHING_PAGE);
 
@@ -559,6 +593,45 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
         return SRB_STATUS_SUCCESS;
     }
     return SRB_STATUS_INVALID_REQUEST;
+}
+
+UCHAR
+virtio_blk_mode_select(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
+{
+    PMODE_PARAMETER_HEADER header;
+    PMODE_CACHING_PAGE cache_page;
+    ULONG len;
+    uint8_t wce;
+
+    if (!IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_CONFIG_WCE)) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    len = srb->DataTransferLength;
+    if (len < sizeof(MODE_PARAMETER_HEADER)) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    header = (PMODE_PARAMETER_HEADER)srb->DataBuffer;
+    if (len < sizeof(MODE_PARAMETER_HEADER) + header->BlockDescriptorLength
+            + sizeof(MODE_CACHING_PAGE)) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    cache_page = (PMODE_CACHING_PAGE)((PUCHAR)(header + 1)
+        + header->BlockDescriptorLength);
+    if (cache_page->PageCode != MODE_PAGE_CACHING) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    wce = cache_page->WriteCacheEnable ? 1 : 0;
+    VIRTIO_DEVICE_SET_CONFIG(&dev_ext->vdev,
+        FIELD_OFFSET(vbif_info_t, wce), &wce, sizeof(wce));
+    dev_ext->info.wce = wce;
+    dev_ext->writeback_cache = wce ? TRUE : FALSE;
+    RPRINTK(DPRTL_ON, ("%s: MODE SELECT set writeback cache %d\n",
+                       VIRTIO_SP_DRIVER_NAME, wce));
+    return SRB_STATUS_SUCCESS;
 }
 
 uint64_t

@@ -1011,6 +1011,10 @@ virtio_sp_init_config_info(virtio_sp_dev_ext_t *dev_ext,
     config_info->MaximumNumberOfTargets         = 1;
     config_info->MaximumNumberOfLogicalUnits    = 1;
     config_info->WmiDataProvider                = FALSE;
+    /*
+     * With VIRTIO_BLK_F_CONFIG_WCE, CachesData stays TRUE even when the
+     * write cache is currently off, because it can be turned on later.
+     */
     config_info->CachesData =
         IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH) ? TRUE : FALSE;
 #elif defined VIRTIO_SCSI_DRIVER
