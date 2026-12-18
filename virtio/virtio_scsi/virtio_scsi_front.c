@@ -100,7 +100,6 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
                          dev_ext->scsi_config.max_lun));
 
     dev_ext->num_phys_breaks = MAX_PHYS_SEGMENTS;
-    dev_ext->num_queues = dev_ext->scsi_config.num_queues;
 }
 
 void

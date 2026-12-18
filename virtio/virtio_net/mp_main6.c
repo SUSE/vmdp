@@ -217,6 +217,8 @@ MPPause(IN NDIS_HANDLE MiniportAdapterContext,
     VNIF_SET_FLAG(adapter, VNF_ADAPTER_PAUSING);
 
     VNIFQuiesce(adapter);
+    /* A paused miniport must not own send NBLs: return the queued ones. */
+    VNIFFreeQueuedSendPackets(adapter, NDIS_STATUS_PAUSED);
 
     VNIF_SET_FLAG(adapter, VNF_ADAPTER_PAUSED);
     VNIF_CLEAR_FLAG(adapter, VNF_ADAPTER_PAUSING);
@@ -234,42 +236,21 @@ MPRestart(IN NDIS_HANDLE MiniportAdapterContext,
 
     PVNIF_ADAPTER adapter = (PVNIF_ADAPTER) MiniportAdapterContext;
     KIRQL old_irql;
-    UINT i;
-    UINT num_rx_to_process;
 
     RPRINTK(DPRTL_ON, ("VNIF: MPRestart %s %x - IN\n",
         adapter->node_name, adapter->CurrentAddress[MAC_LAST_DIGIT]));
 
     VNIF_CLEAR_FLAG(adapter, VNF_ADAPTER_PAUSED);
 
-    KeRaiseIrql(DISPATCH_LEVEL, &old_irql);
-    for (i = 0; i < adapter->num_paths; i++) {
-        num_rx_to_process = VNIF_RING_HAS_UNCONSUMED_RESPONSES(
-            adapter->path[i].rx);
-        if (num_rx_to_process != 0){
-            RPRINTK(DPRTL_ON, ("  Number of RX[%d] to process: %d\n",
-                               i,
-                               num_rx_to_process));
-#if NDIS_SUPPORT_NDIS685
-            if (adapter->b_use_ndis_poll == TRUE) {
-                NdisRequestPoll(adapter->path[i].rx_poll_context.nph, NULL);
-            } else {
-#endif
-                vnif_txrx_interrupt_dpc(adapter,
-                                        VNIF_RX_INT,
-                                        i,
-                                        NDIS_INDICATE_ALL_NBLS);
-#if NDIS_SUPPORT_NDIS685
-            }
-#endif
-        }
-    }
-    KeLowerIrql(old_irql);
-
     if (VNIF_TEST_FLAG(adapter, VNF_ADAPTER_NEEDS_RSTART)) {
         vnif_restart_interface(adapter);
         VNIF_CLEAR_FLAG(adapter, VNF_ADAPTER_NEEDS_RSTART);
     }
+
+    /* After the restart, which may rebuild the queues. */
+    KeRaiseIrql(DISPATCH_LEVEL, &old_irql);
+    vnif_kick_paths(adapter);
+    KeLowerIrql(old_irql);
 
     RPRINTK(DPRTL_ON, ("VNIF: MPRestart %s %x - OUT\n",
         adapter->node_name, adapter->CurrentAddress[MAC_LAST_DIGIT]));

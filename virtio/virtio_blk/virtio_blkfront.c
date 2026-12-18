@@ -58,6 +58,19 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
         dev_ext->info.num_queues = 1;
     }
 
+    /*
+     * With VIRTIO_BLK_F_CONFIG_WCE the device reports (and lets the guest
+     * change) the current write cache mode in the wce config field.
+     * Without it, a device that offers VIRTIO_BLK_F_FLUSH has a writeback
+     * cache and one that does not is writethrough.
+     */
+    if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_CONFIG_WCE)) {
+        dev_ext->writeback_cache = dev_ext->info.wce ? TRUE : FALSE;
+    } else {
+        dev_ext->writeback_cache =
+            IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH) ? TRUE : FALSE;
+    }
+
 #if (NTDDI_VERSION >= NTDDI_WIN8)
     if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD)) {
         dev_ext->info.discard_sector_alignment =
@@ -84,8 +97,6 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
     } else {
         dev_ext->num_phys_breaks = DEFAULT_MAX_PHYS_SEGS;
     }
-
-    dev_ext->num_queues = dev_ext->info.num_queues;
 }
 
 void
@@ -186,6 +197,12 @@ void virtio_sp_enable_features(virtio_sp_dev_ext_t *dev_ext)
         virtio_feature_enable(guest_features, VIRTIO_BLK_F_FLUSH);
         RPRINTK(DPRTL_INIT, ("%s: enable VIRTIO_BLK_F_FLUSH\n", __func__));
     }
+    if (virtio_is_feature_enabled(dev_ext->features,
+                                  VIRTIO_BLK_F_CONFIG_WCE)) {
+        virtio_feature_enable(guest_features, VIRTIO_BLK_F_CONFIG_WCE);
+        RPRINTK(DPRTL_INIT, ("%s: enable VIRTIO_BLK_F_CONFIG_WCE\n",
+                             __func__));
+    }
     if (virtio_is_feature_enabled(dev_ext->features, VIRTIO_BLK_F_BARRIER)) {
         virtio_feature_enable(guest_features, VIRTIO_BLK_F_BARRIER);
         RPRINTK(DPRTL_INIT, ("%s: enable VIRTIO_BLK_F_BARRIER\n", __func__));
@@ -247,12 +264,34 @@ virtio_sp_initialize(virtio_sp_dev_ext_t *dev_ext)
 #endif
 }
 
+/*
+ * Copy an INQUIRY response that was built in a local buffer to the SRB,
+ * bounded by the SRB buffer length and the CDB allocation length.
+ */
+static UCHAR
+virtio_blk_copy_inquiry_data(PSCSI_REQUEST_BLOCK srb,
+                             const void *data,
+                             ULONG data_len)
+{
+    ULONG len;
+    ULONG alloc_len;
+
+    alloc_len = ((ULONG)srb->Cdb[3] << 8) | srb->Cdb[4];
+    len = min(data_len, srb->DataTransferLength);
+    len = min(len, alloc_len);
+    if (len && srb->DataBuffer == NULL) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+    if (len) {
+        memcpy(srb->DataBuffer, data, len);
+    }
+    srb->DataTransferLength = len;
+    return SRB_STATUS_SUCCESS;
+}
+
 void
 virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 {
-    PINQUIRYDATA inquiryData;
-    unsigned int i;
-
     RPRINTK(DPRTL_CONFIG,
         ("%s %x: SCSIOP_INQUIRY l = %x, isz = %x, srb = %x\n",
          VIRTIO_SP_DRIVER_NAME,
@@ -265,8 +304,10 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 
     srb->SrbStatus = SRB_STATUS_SUCCESS;
     if (srb->Cdb[1] == 0) {
-        inquiryData = srb->DataBuffer;
-        memset(inquiryData, 0, srb->DataTransferLength);
+        INQUIRYDATA inq;
+        PINQUIRYDATA inquiryData = &inq;
+
+        memset(inquiryData, 0, sizeof(inq));
 
         inquiryData->DeviceType = DIRECT_ACCESS_DEVICE;
         inquiryData->DeviceTypeQualifier = DEVICE_CONNECTED;
@@ -279,44 +320,20 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
         inquiryData->HiSupport = 1;
         inquiryData->Wide32Bit = 1;
 
+        memcpy(inquiryData->VendorId, "SUSE    ", 8);
+        memcpy(inquiryData->ProductId, "VirtIo Block    ", 16);
+        memcpy(inquiryData->ProductRevisionLevel, "0.01", 4);
 
-        for (i = 0; i < 8; i++) {
-            inquiryData->VendorId[i] = ' ';
-        }
-
-        inquiryData->VendorId[0] = 'S';
-        inquiryData->VendorId[1] = 'U';
-        inquiryData->VendorId[2] = 'S';
-        inquiryData->VendorId[3] = 'E';
-
-        for (i = 0; i < 16; i++) {
-            inquiryData->ProductId[i] = ' ';
-        }
-
-        inquiryData->ProductId[0] = 'V';
-        inquiryData->ProductId[1] = 'i';
-        inquiryData->ProductId[2] = 'r';
-        inquiryData->ProductId[3] = 't';
-        inquiryData->ProductId[4] = 'I';
-        inquiryData->ProductId[5] = 'o';
-        inquiryData->ProductId[6] = ' ';
-        inquiryData->ProductId[7] = 'B';
-        inquiryData->ProductId[8] = 'l';
-        inquiryData->ProductId[9] = 'o';
-        inquiryData->ProductId[10] = 'c';
-        inquiryData->ProductId[11] = 'k';
-
-        inquiryData->ProductRevisionLevel[0] = '0';
-        inquiryData->ProductRevisionLevel[1] = '.';
-        inquiryData->ProductRevisionLevel[2] = '0';
-        inquiryData->ProductRevisionLevel[3] = '1';
+        srb->SrbStatus = virtio_blk_copy_inquiry_data(srb, &inq, sizeof(inq));
     } else if (srb->Cdb[1] & 1) {
-        /* The EVPD bit is set.  Check which page to return. */
+        /*
+         * The EVPD bit is set.  Each page is built in a local buffer and
+         * copied out bounded by the SRB buffer and the allocation length.
+         */
         switch (srb->Cdb[2]) {
         case VPD_SUPPORTED_PAGES: {
-            PVPD_SUPPORTED_PAGES_PAGE spage;
-
-            spage = (PVPD_SUPPORTED_PAGES_PAGE)srb->DataBuffer;
+            UCHAR buf[sizeof(VPD_SUPPORTED_PAGES_PAGE) + 8] = {0};
+            PVPD_SUPPORTED_PAGES_PAGE spage = (PVPD_SUPPORTED_PAGES_PAGE)buf;
 
             RPRINTK(DPRTL_CONFIG,
                     ("%x: SCSIOP_INQUIRY page 0.\n",
@@ -324,7 +341,6 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
             spage->DeviceType = DIRECT_ACCESS_DEVICE;
             spage->DeviceTypeQualifier = DEVICE_CONNECTED;
             spage->PageCode = VPD_SUPPORTED_PAGES;
-            /* spage->Reserved; */
             spage->SupportedPageList[0] = VPD_SUPPORTED_PAGES;
             spage->SupportedPageList[1] = VPD_SERIAL_NUMBER;
             spage->SupportedPageList[2] = VPD_DEVICE_IDENTIFIERS;
@@ -339,43 +355,17 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                 spage->PageLength = 6;
             }
 #endif
+            srb->SrbStatus = virtio_blk_copy_inquiry_data(srb, buf,
+                sizeof(VPD_SUPPORTED_PAGES_PAGE) + spage->PageLength);
             break;
         }
-        case VPD_DEVICE_IDENTIFIERS: {
-            PVPD_IDENTIFICATION_PAGE ipage;
-
-            ipage = (PVPD_IDENTIFICATION_PAGE)srb->DataBuffer;
-
-            RPRINTK(DPRTL_CONFIG,
-                    ("%x: SCSIOP_INQUIRY page 83 %s, %d, %d.\n",
-                     srb->TargetId,
-                     VBIF_DESIGNATOR_STR,
-                     strlen(VBIF_DESIGNATOR_STR),
-                     sizeof(VPD_IDENTIFICATION_PAGE)));
-
-            ipage->DeviceType = DIRECT_ACCESS_DEVICE;
-            ipage->DeviceTypeQualifier = DEVICE_CONNECTED;
-            ipage->PageCode = VPD_DEVICE_IDENTIFIERS;
-            /* ipage->Reserved; */
-            ipage->PageLength =
-                sizeof(VPD_IDENTIFICATION_PAGE) +
-                (uint8_t)strlen(VBIF_DESIGNATOR_STR);
-            ipage->Descriptors[0] = VpdCodeSetAscii;
-            ipage->Descriptors[1] = VpdIdentifierTypeSCSINameString;
-            /* ipage->Descriptors[2] = reserved; */
-            ipage->Descriptors[3] =
-                (uint8_t)strlen(VBIF_DESIGNATOR_STR);
-
-            memcpy(&ipage->Descriptors[4],
-                VBIF_DESIGNATOR_STR,
-                strlen(VBIF_DESIGNATOR_STR));
-            break;
-        }
+        case VPD_DEVICE_IDENTIFIERS:
         case VPD_SERIAL_NUMBER: {
-            if (dev_ext->sn[0] == '\0') {
-                if (virtio_blk_do_sn(dev_ext, srb) == TRUE) {
-                    srb->SrbStatus = SRB_STATUS_PENDING;
-                } else {
+            /* Both pages are built from the device serial number. */
+            if (dev_ext->sn_ok == FALSE) {
+                srb->SrbStatus = SRB_STATUS_PENDING;
+                if (virtio_blk_do_sn(dev_ext, srb) == FALSE
+                        && srb->SrbStatus == SRB_STATUS_PENDING) {
                     srb->SrbStatus = SRB_STATUS_ERROR;
                 }
             } else {
@@ -385,7 +375,8 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
         }
 #if (NTDDI_VERSION >= NTDDI_WIN8)
         case VPD_BLOCK_LIMITS: {
-            PVPD_BLOCK_LIMITS_PAGE lpage;
+            VPD_BLOCK_LIMITS_PAGE lbuf = {0};
+            PVPD_BLOCK_LIMITS_PAGE lpage = &lbuf;
             ULONG max_io_size;
             USHORT page_len;
 
@@ -394,7 +385,6 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                      srb->TargetId));
             max_io_size = dev_ext->max_xfer_len / dev_ext->info.blk_size;
             page_len = 0x10;
-            lpage = (PVPD_BLOCK_LIMITS_PAGE)srb->DataBuffer;
             lpage->DeviceType = DIRECT_ACCESS_DEVICE;
             lpage->DeviceTypeQualifier = DEVICE_CONNECTED;
             lpage->PageCode = VPD_BLOCK_LIMITS;
@@ -404,8 +394,7 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                           &max_io_size);
             REVERSE_BYTES(&lpage->OptimalTransferLength,
                           &dev_ext->info.opt_io_size);
-            if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD) &&
-                    (srb->DataTransferLength >= 0x14)) {
+            if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD)) {
                 ULONG max_discard_sectors = dev_ext->info.max_discard_sectors;
                 ULONG discard_sector_alignment = 0;
                 ULONG opt_unmap_granularity =
@@ -424,62 +413,56 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                 lpage->UGAValid = 1;
             }
             REVERSE_BYTES_SHORT(&lpage->PageLength, &page_len);
-            srb->DataTransferLength =
-                FIELD_OFFSET(VPD_BLOCK_LIMITS_PAGE, Reserved0) + page_len;
+            srb->SrbStatus = virtio_blk_copy_inquiry_data(srb, &lbuf,
+                FIELD_OFFSET(VPD_BLOCK_LIMITS_PAGE, Reserved0) + page_len);
             break;
         }
         case VPD_BLOCK_DEVICE_CHARACTERISTICS: {
-            PVPD_BLOCK_DEVICE_CHARACTERISTICS_PAGE cpage;
+            VPD_BLOCK_DEVICE_CHARACTERISTICS_PAGE cbuf = {0};
+            PVPD_BLOCK_DEVICE_CHARACTERISTICS_PAGE cpage = &cbuf;
 
             RPRINTK(DPRTL_CONFIG,
                    ("%x: SCSIOP_INQUIRY VPD_BLOCK_DEVICE_CHARACTERISTICS B1.\n",
                     srb->TargetId));
-            if (srb->DataTransferLength >= 0x8) {
-                cpage = (PVPD_BLOCK_DEVICE_CHARACTERISTICS_PAGE)srb->DataBuffer;
-                cpage->DeviceType = DIRECT_ACCESS_DEVICE;
-                cpage->DeviceTypeQualifier = DEVICE_CONNECTED;
-                cpage->PageCode = VPD_BLOCK_DEVICE_CHARACTERISTICS;
-                cpage->PageLength = 0x3C;
-                cpage->MediumRotationRateMsb = 0;
-                cpage->MediumRotationRateLsb = 0;
-                cpage->NominalFormFactor = 0;
-            } else {
-                PRINTK(("%x: VPD_BLOCK_DEVICE_CHARACTERISTICS buf too small.\n",
-                         srb->TargetId));
-                srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-            }
+            cpage->DeviceType = DIRECT_ACCESS_DEVICE;
+            cpage->DeviceTypeQualifier = DEVICE_CONNECTED;
+            cpage->PageCode = VPD_BLOCK_DEVICE_CHARACTERISTICS;
+            cpage->PageLength = 0x3C;
+            cpage->MediumRotationRateMsb = 0;
+            cpage->MediumRotationRateLsb = 0;
+            cpage->NominalFormFactor = 0;
+            srb->SrbStatus = virtio_blk_copy_inquiry_data(srb, &cbuf,
+                                                          sizeof(cbuf));
             break;
         }
         case VPD_LOGICAL_BLOCK_PROVISIONING: {
-            PVPD_LOGICAL_BLOCK_PROVISIONING_PAGE ppage;
+            VPD_LOGICAL_BLOCK_PROVISIONING_PAGE pbuf = {0};
+            PVPD_LOGICAL_BLOCK_PROVISIONING_PAGE ppage = &pbuf;
             USHORT pageLen = 0x04;
 
             RPRINTK(DPRTL_CONFIG,
                     ("%x: SCSIOP_INQUIRY VPD_LOGICAL_BLOCK_PROVISIONING B2.\n",
                      srb->TargetId));
-            if (srb->DataTransferLength >= 0x8) {
-                ppage = (PVPD_LOGICAL_BLOCK_PROVISIONING_PAGE)srb->DataBuffer;
-                ppage->DeviceType = DIRECT_ACCESS_DEVICE;
-                ppage->DeviceTypeQualifier = DEVICE_CONNECTED;
-                ppage->PageCode = VPD_LOGICAL_BLOCK_PROVISIONING;
-                REVERSE_BYTES_SHORT(&ppage->PageLength, &pageLen);
+            ppage->DeviceType = DIRECT_ACCESS_DEVICE;
+            ppage->DeviceTypeQualifier = DEVICE_CONNECTED;
+            ppage->PageCode = VPD_LOGICAL_BLOCK_PROVISIONING;
+            REVERSE_BYTES_SHORT(&ppage->PageLength, &pageLen);
 
-                ppage->DP = 0;
-                ppage->LBPRZ = 0;
-                ppage->LBPWS10 = 0;
-                ppage->LBPWS = 0;
-                if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD)) {
-                    ppage->LBPU = 1;
-                    ppage->ProvisioningType = PROVISIONING_TYPE_THIN;
-                } else {
-                    ppage->LBPU = 0;
-                    ppage->ProvisioningType = PROVISIONING_TYPE_RESOURCE;
-                }
-            } else {
-                PRINTK(("%x: VPD_LOGICAL_BLOCK_PROVISIONING buf too small.\n",
-                         srb->TargetId));
-                srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-            }
+            ppage->DP = 0;
+            ppage->LBPRZ = 0;
+            ppage->LBPWS10 = 0;
+            ppage->LBPWS = 0;
+            ppage->LBPU =
+                IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD) ? 1 : 0;
+            /*
+             * virtio-blk reports discard support, but not how the backing
+             * storage is provisioned.  Reporting THIN makes Windows use
+             * GET LBA STATUS during ReTrim.
+             */
+            ppage->ProvisioningType = PROVISIONING_TYPE_UNKNOWN;
+            srb->SrbStatus = virtio_blk_copy_inquiry_data(
+                srb, &pbuf, FIELD_OFFSET(VPD_LOGICAL_BLOCK_PROVISIONING_PAGE,
+                                         ThresholdExponent) + pageLen);
             break;
         }
 #endif
@@ -492,7 +475,9 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
     }
 
     if (dev_ext->queue_depth) {
-        SP_SET_QUEUE_DEPTH(dev_ext, srb);
+        /* Per LUN depth covers all request queues, not just one. */
+        SP_SET_QUEUE_DEPTH_VAL(dev_ext, srb,
+                               dev_ext->queue_depth * dev_ext->num_queues);
     }
 }
 
@@ -507,6 +492,12 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 
     cdb = (PCDB)&srb->Cdb[0];
     len = srb->DataTransferLength;
+
+    /* Saved values are not supported. */
+    if (cdb->MODE_SENSE.Pc == 3) {
+        return SRB_STATUS_ERROR;
+    }
+
     if ((cdb->MODE_SENSE.PageCode == MODE_PAGE_CACHING)
             || (cdb->MODE_SENSE.PageCode == MODE_SENSE_RETURN_ALL)
             || (cdb->MODE_SENSE.PageCode == MODE_PAGE_VENDOR_SPECIFIC)) {
@@ -517,7 +508,9 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 
         header = srb->DataBuffer;
         memset(header, 0, sizeof(MODE_PARAMETER_HEADER));
-        header->DeviceSpecificParameter = MODE_DSP_FUA_SUPPORTED;
+        if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH)) {
+            header->DeviceSpecificParameter = MODE_DSP_FUA_SUPPORTED;
+        }
 
         if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_RO)) {
             header->DeviceSpecificParameter |= MODE_DSP_WRITE_PROTECT;
@@ -547,8 +540,15 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
                 memset(cache_page, 0, sizeof(MODE_CACHING_PAGE));
                 cache_page->PageCode = MODE_PAGE_CACHING;
                 cache_page->PageLength = 10;
-                cache_page->WriteCacheEnable =
-                    IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_FLUSH) ? 1 : 0;
+                if (cdb->MODE_SENSE.Pc == 1) {
+                    /* Changeable values: WCE only with CONFIG_WCE. */
+                    cache_page->WriteCacheEnable = IS_BIT_SET(
+                        dev_ext->features, VIRTIO_BLK_F_CONFIG_WCE) ? 1 : 0;
+                } else {
+                    /* Current values, also used as the default values. */
+                    cache_page->WriteCacheEnable =
+                        dev_ext->writeback_cache ? 1 : 0;
+                }
                 srb->DataTransferLength = sizeof(MODE_PARAMETER_HEADER) +
                     sizeof(MODE_CACHING_PAGE);
 
@@ -559,6 +559,45 @@ virtio_blk_mode_sense(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
         return SRB_STATUS_SUCCESS;
     }
     return SRB_STATUS_INVALID_REQUEST;
+}
+
+UCHAR
+virtio_blk_mode_select(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
+{
+    PMODE_PARAMETER_HEADER header;
+    PMODE_CACHING_PAGE cache_page;
+    ULONG len;
+    uint8_t wce;
+
+    if (!IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_CONFIG_WCE)) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    len = srb->DataTransferLength;
+    if (len < sizeof(MODE_PARAMETER_HEADER)) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    header = (PMODE_PARAMETER_HEADER)srb->DataBuffer;
+    if (len < sizeof(MODE_PARAMETER_HEADER) + header->BlockDescriptorLength
+            + sizeof(MODE_CACHING_PAGE)) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    cache_page = (PMODE_CACHING_PAGE)((PUCHAR)(header + 1)
+        + header->BlockDescriptorLength);
+    if (cache_page->PageCode != MODE_PAGE_CACHING) {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+
+    wce = cache_page->WriteCacheEnable ? 1 : 0;
+    VIRTIO_DEVICE_SET_CONFIG(&dev_ext->vdev,
+        FIELD_OFFSET(vbif_info_t, wce), &wce, sizeof(wce));
+    dev_ext->info.wce = wce;
+    dev_ext->writeback_cache = wce ? TRUE : FALSE;
+    RPRINTK(DPRTL_ON, ("%s: MODE SELECT set writeback cache %d\n",
+                       VIRTIO_SP_DRIVER_NAME, wce));
+    return SRB_STATUS_SUCCESS;
 }
 
 uint64_t
@@ -603,42 +642,103 @@ virtio_blk_get_lba(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
     return lba.AsULongLong * (dev_ext->info.blk_size / SECTOR_SIZE);
 }
 
-BOOLEAN
-virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
+/*
+ * Add a prepared flush, serial number or unmap request to request queue qidx.
+ * StorPort is told the capacity of all request queues together, so when qidx
+ * is full the other request queues are tried, as virtio_scsi_do_cmd() does
+ * for reads and writes.  When every queue is full, StorPort is asked to hold
+ * new requests and the srb is set to SRB_STATUS_BUSY so that it is retried
+ * instead of failed.
+ */
+static BOOLEAN
+virtio_blk_add_request(virtio_sp_dev_ext_t *dev_ext,
+                       SCSI_REQUEST_BLOCK *srb,
+                       vbif_srb_ext_t *srb_ext,
+                       ULONG qidx)
 {
-#ifdef IS_STORPORT
-    STARTIO_PERFORMANCE_PARAMETERS param;
-#endif
     PHYSICAL_ADDRESS pa;
-    vbif_srb_ext_t *srb_ext;
     KLOCK_QUEUE_HANDLE lh;
     ULONG len;
-    ULONG qidx;
+    ULONG tries;
+    ULONG i;
+    int num_free;
+
+#ifdef IS_STORPORT
+    tries = dev_ext->num_queues;
+#else
+    tries = 1;
+#endif
+    for (i = 0; i < tries; i++) {
+        KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx],
+                                                 &lh);
+        if (dev_ext->reset_in_progress) {
+            /*
+             * Only the FUA re-flush of a completion that was already running
+             * gets here, StartIo is gated.  The bus reset only completes the
+             * requests it finds in the queues, so the caller completes this one
+             * with SRB_STATUS_BUS_RESET.
+             */
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            srb->SrbStatus = SRB_STATUS_BUS_RESET;
+            return FALSE;
+        }
+        if (dev_ext->indirect) {
+            pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
+            num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
+                &srb_ext->sg[0],
+                srb_ext->out,
+                srb_ext->in,
+                &srb_ext->vbr,
+                srb_ext->vr_desc,
+                pa.QuadPart);
+        } else {
+            num_free = vq_add_buf(dev_ext->vq[qidx],
+                &srb_ext->sg[0],
+                srb_ext->out,
+                srb_ext->in,
+                &srb_ext->vbr);
+        }
+        if (num_free >= 0) {
+            vq_kick(dev_ext->vq[qidx]);
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            return TRUE;
+        }
+        KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+
+        DPRINTK(DPRTL_IO, ("%s %s: queue %d full\n",
+                           VIRTIO_SP_DRIVER_NAME, __func__, qidx));
+        qidx = VIRTIO_SCSI_QUEUE_REQUEST
+            + ((qidx - VIRTIO_SCSI_QUEUE_REQUEST + 1) % dev_ext->num_queues);
+    }
+
+    SP_BUSY(dev_ext, VSP_BUSY_REQUESTS_TO_COMPLETE);
+    srb->SrbStatus = SRB_STATUS_BUSY;
+    DPRINTK(DPRTL_UNEXPD, ("%s %s: all request queues full\n",
+                           VIRTIO_SP_DRIVER_NAME, __func__));
+    return FALSE;
+}
+
+/*
+ * qidx: the request queue to try first.  StorPortStartIo callers pass
+ * virtio_sp_get_queue_index(); the write-through re-flush passes the queue
+ * the write completed on, which has just freed a slot.
+ */
+BOOLEAN
+virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext,
+                    SCSI_REQUEST_BLOCK *srb,
+                    ULONG qidx)
+{
+    PHYSICAL_ADDRESS pa;
+    vbif_srb_ext_t *srb_ext;
+    ULONG len;
 #ifndef IS_STORPORT
     ULONG wait   = 100000;
-#endif
     ULONG status = SRB_STATUS_ERROR;
-    int num_free;
+#endif
 
     srb_ext = (vbif_srb_ext_t *)srb->SrbExtension;
 
     DPRINTK(DPRTL_TRC, ("%s: %s.\n", VIRTIO_SP_DRIVER_NAME, __func__));
-
-#ifdef IS_STORPORT
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-        } else {
-            qidx = 0;
-        }
-    } else {
-        qidx = 0;
-    }
-#else
-    qidx = 0;
-#endif
 
     srb_ext->vbr.out_hdr.sector = 0;
     srb_ext->vbr.out_hdr.ioprio = 0;
@@ -657,31 +757,10 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext->sg[1].phys_addr = pa.QuadPart;
     srb_ext->sg[1].len   = sizeof(srb_ext->vbr.status);
 
-    KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
-
     DPRINTK(DPRTL_PWR, ("%s: srb %p qidx %d\n", __func__, srb, qidx));
 
     dev_ext->op_mode |= OP_MODE_FLUSH;
-    if (dev_ext->indirect) {
-        pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
-        num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr,
-            srb_ext->vr_desc,
-            pa.QuadPart);
-    } else {
-        num_free = vq_add_buf(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr);
-    }
-    if (num_free >= 0) {
-        vq_kick(dev_ext->vq[qidx]);
-
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+    if (virtio_blk_add_request(dev_ext, srb, srb_ext, qidx)) {
 
 #ifndef IS_STORPORT
         for (i = 0; i < wait; i++) {
@@ -711,38 +790,21 @@ virtio_blk_do_flush(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     }
 
     PRINTK(("Failed to add FLUSH srb: %p.\n", srb));
-    KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
     return FALSE;
 }
 
 BOOLEAN
 virtio_blk_do_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
-#ifdef IS_STORPORT
-    STARTIO_PERFORMANCE_PARAMETERS param;
-#endif
     vbif_srb_ext_t *srb_ext;
     PHYSICAL_ADDRESS pa;
-    KLOCK_QUEUE_HANDLE lh;
-    ULONG status;
     ULONG qidx;
     ULONG len = 0UL;
-    int num_free;
 
     srb_ext = (vbif_srb_ext_t *)srb->SrbExtension;
 
 #ifdef IS_STORPORT
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-        } else {
-            qidx = 0;
-        }
-    } else {
-        qidx = 0;
-    }
+    qidx = virtio_sp_get_queue_index(dev_ext, srb);
 #else
     qidx = 0;
 #endif
@@ -766,96 +828,94 @@ virtio_blk_do_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext->sg[2].phys_addr = pa.QuadPart;
     srb_ext->sg[2].len = sizeof(srb_ext->vbr.status);
 
-    KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
-    if (dev_ext->indirect) {
-        pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
-        num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr,
-            srb_ext->vr_desc,
-            pa.QuadPart);
-    } else {
-        num_free = vq_add_buf(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr);
-    }
-    if (num_free >= 0) {
-        vq_kick(dev_ext->vq[qidx]);
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+    if (virtio_blk_add_request(dev_ext, srb, srb_ext, qidx)) {
         DPRINTK(DPRTL_TRC, ("%s: %s out.\n", VIRTIO_SP_DRIVER_NAME, __func__));
         return TRUE;
     }
-    KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
-
-    SP_BUSY(dev_ext, max(dev_ext->queue_depth, 2));
-    DPRINTK(DPRTL_UNEXPD, ("%s %s: busy out FALSE\n",
-                           VIRTIO_SP_DRIVER_NAME, __func__));
     return FALSE;
 }
 
 void
 virtio_blk_fill_sn(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
-    PVPD_SERIAL_NUMBER_PAGE snpage;
+    UCHAR buf[sizeof(VPD_IDENTIFICATION_PAGE)
+              + sizeof(VPD_IDENTIFICATION_DESCRIPTOR)
+              + VIRTIO_BLK_SERIAL_STRLEN] = {0};
     size_t len;
-    ULONG srb_buf_len;
 
     RPRINTK(DPRTL_CONFIG, ("%s %x\n", __func__, srb->TargetId));
 
+    dev_ext->sn_ok = TRUE;
     len = strnlen(dev_ext->sn, sizeof(dev_ext->sn));
-    srb_buf_len = srb->DataTransferLength;
-    if(srb_buf_len < sizeof(VPD_SERIAL_NUMBER_PAGE) + len) {
-        PRINTK(("%s: data len too small %d, %d\n",
-                __func__, srb_buf_len, sizeof(VPD_SERIAL_NUMBER_PAGE) + len));
-        srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        return;
-    }
 
-    if (len == 0) {
-        PRINTK(("%s: No serial number provided.\n", VIRTIO_SP_DRIVER_NAME));
-        dev_ext->sn[0] = '0';
-        dev_ext->sn[1] = '\0';
-        len = 1;
-    }
+    if (srb->Cdb[2] == VPD_DEVICE_IDENTIFIERS) {
+        PVPD_IDENTIFICATION_PAGE ipage = (PVPD_IDENTIFICATION_PAGE)buf;
+        PVPD_IDENTIFICATION_DESCRIPTOR desc =
+            (PVPD_IDENTIFICATION_DESCRIPTOR)ipage->Descriptors;
 
-    snpage = (PVPD_SERIAL_NUMBER_PAGE)srb->DataBuffer;
-    RtlZeroMemory(snpage, srb_buf_len);
-    snpage->DeviceType = DIRECT_ACCESS_DEVICE;
-    snpage->DeviceTypeQualifier = DEVICE_CONNECTED;
-    snpage->PageCode = VPD_SERIAL_NUMBER;
-    /* snpage->Reserved; */
-    snpage->PageLength = (UCHAR)len;
-    memcpy(&snpage->SerialNumber, &dev_ext->sn, len);
-    srb->DataTransferLength = (ULONG)(sizeof(VPD_SERIAL_NUMBER_PAGE) + len);
-    srb->SrbStatus = SRB_STATUS_SUCCESS;
+        ipage->DeviceType = DIRECT_ACCESS_DEVICE;
+        ipage->DeviceTypeQualifier = DEVICE_CONNECTED;
+        ipage->PageCode = VPD_DEVICE_IDENTIFIERS;
+        if (len) {
+            /* The serial number identifies the disk. */
+            desc->CodeSet = VpdCodeSetAscii;
+            desc->IdentifierType = VpdIdentifierTypeVendorSpecific;
+            desc->IdentifierLength = (UCHAR)len;
+            memcpy(desc->Identifier, dev_ext->sn, len);
+        } else {
+            /* No serial number: use the PCI location, unique per VM. */
+            desc->CodeSet = VpdCodeSetBinary;
+            desc->IdentifierType = VpdIdentifierTypeEUI64;
+            desc->IdentifierLength = 8;
+            desc->Identifier[0] = (UCHAR)(dev_ext->bus_number >> 24);
+            desc->Identifier[1] = (UCHAR)(dev_ext->bus_number >> 16);
+            desc->Identifier[2] = (UCHAR)(dev_ext->bus_number >> 8);
+            desc->Identifier[3] = (UCHAR)dev_ext->bus_number;
+            desc->Identifier[4] = (UCHAR)(dev_ext->slot_number >> 24);
+            desc->Identifier[5] = (UCHAR)(dev_ext->slot_number >> 16);
+            desc->Identifier[6] = (UCHAR)(dev_ext->slot_number >> 8);
+            desc->Identifier[7] = (UCHAR)dev_ext->slot_number;
+        }
+        ipage->PageLength = (UCHAR)(sizeof(VPD_IDENTIFICATION_DESCRIPTOR)
+                                    + desc->IdentifierLength);
+        srb->SrbStatus = virtio_blk_copy_inquiry_data(srb, buf,
+            sizeof(VPD_IDENTIFICATION_PAGE) + ipage->PageLength);
+    } else {
+        PVPD_SERIAL_NUMBER_PAGE snpage = (PVPD_SERIAL_NUMBER_PAGE)buf;
+
+        snpage->DeviceType = DIRECT_ACCESS_DEVICE;
+        snpage->DeviceTypeQualifier = DEVICE_CONNECTED;
+        snpage->PageCode = VPD_SERIAL_NUMBER;
+        if (len) {
+            memcpy(snpage->SerialNumber, dev_ext->sn, len);
+        } else {
+            PRINTK(("%s: No serial number provided.\n",
+                    VIRTIO_SP_DRIVER_NAME));
+            snpage->SerialNumber[0] = '0';
+            len = 1;
+        }
+        snpage->PageLength = (UCHAR)len;
+        srb->SrbStatus = virtio_blk_copy_inquiry_data(srb, buf,
+            (ULONG)(sizeof(VPD_SERIAL_NUMBER_PAGE) + len));
+    }
     srb->ScsiStatus = SCSISTAT_GOOD;
-    RPRINTK(DPRTL_CONFIG, ("%s: Setting serial number to %s.\n",
-                           VIRTIO_SP_DRIVER_NAME, snpage->SerialNumber));
 }
 
 #if (NTDDI_VERSION >= NTDDI_WIN8)
 BOOLEAN
 virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
 {
-    STARTIO_PERFORMANCE_PARAMETERS param;
     vbif_srb_ext_t *srb_ext;
     PUNMAP_LIST_HEADER unmap_list;
     PVOID srb_buf;
     PUNMAP_BLOCK_DESCRIPTOR blk_descrs;
     ULONGLONG blk_start_lba;
     PHYSICAL_ADDRESS pa;
-    KLOCK_QUEUE_HANDLE lh;
     ULONG blk_descr_lba_cnt;
     ULONG srb_buf_len;
     ULONG i;
     ULONG len = 0UL;
     ULONG qidx = 0;
-    ULONG status;
-    int num_free;
     USHORT blk_descr_cnt;
     USHORT blk_desc_data_len;
 
@@ -891,11 +951,11 @@ virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
         DPRINTK(DPRTL_ON,
             ("[%d] blk_descr_cnt %d blk_start_lba %llu blk_descr_lba_cnt %lu\n",
             i, blk_descr_cnt, blk_start_lba, blk_descr_lba_cnt));
-        dev_ext->blk_discard[i].sector =
+        srb_ext->blk_discard[i].sector =
             blk_start_lba * (dev_ext->info.blk_size / SECTOR_SIZE);
-        dev_ext->blk_discard[i].num_sectors =
+        srb_ext->blk_discard[i].num_sectors =
             blk_descr_lba_cnt * (dev_ext->info.blk_size / SECTOR_SIZE);
-        dev_ext->blk_discard[i].flags = 0;
+        srb_ext->blk_discard[i].flags = 0;
     }
 
     srb_ext->vbr.out_hdr.sector = 0;
@@ -909,7 +969,7 @@ virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext->sg[0].phys_addr = pa.QuadPart;
     srb_ext->sg[0].len   = sizeof(srb_ext->vbr.out_hdr);
 
-    pa = MmGetPhysicalAddress(&dev_ext->blk_discard[0]);
+    pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, &srb_ext->blk_discard[0], &len);
     srb_ext->sg[1].phys_addr = pa.QuadPart;
     srb_ext->sg[1].len =
         sizeof(virtio_blk_discard_write_zeroes_t) * blk_descr_cnt;
@@ -918,46 +978,12 @@ virtio_blk_do_unmap(virtio_sp_dev_ext_t *dev_ext, SCSI_REQUEST_BLOCK *srb)
     srb_ext->sg[2].phys_addr = pa.QuadPart;
     srb_ext->sg[2].len = sizeof(srb_ext->vbr.status);
 
-    if (dev_ext->num_queues > 1) {
-        param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
-        status = StorPortGetStartIoPerfParams(dev_ext, srb, &param);
-        if (status == STOR_STATUS_SUCCESS && param.MessageNumber != 0) {
-            qidx = param.MessageNumber - 1;
-        } else {
-            qidx = 0;
-        }
-    } else {
-        qidx = 0;
-    }
+    qidx = virtio_sp_get_queue_index(dev_ext, srb);
 
-    KeAcquireInStackQueuedSpinLockAtDpcLevel(&dev_ext->requestq_lock[qidx], &lh);
-    if (dev_ext->indirect) {
-        pa = SP_GET_PHYSICAL_ADDRESS(dev_ext, NULL, srb_ext->vr_desc, &len);
-        num_free = vq_add_buf_indirect(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr,
-            srb_ext->vr_desc,
-            pa.QuadPart);
-    } else {
-        num_free = vq_add_buf(dev_ext->vq[qidx],
-            &srb_ext->sg[0],
-            srb_ext->out,
-            srb_ext->in,
-            &srb_ext->vbr);
-    }
-    if (num_free >= 0) {
-        vq_kick(dev_ext->vq[qidx]);
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+    if (virtio_blk_add_request(dev_ext, srb, srb_ext, qidx)) {
         DPRINTK(DPRTL_TRC, ("%s: %s out.\n", VIRTIO_SP_DRIVER_NAME, __func__));
         return TRUE;
     }
-    KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
-
-    SP_BUSY(dev_ext, max(dev_ext->queue_depth, 2));
-    DPRINTK(DPRTL_UNEXPD, ("%s %s: busy out FALSE\n",
-                           VIRTIO_SP_DRIVER_NAME, __func__));
     return FALSE;
 }
 #endif

@@ -31,8 +31,42 @@
 static ULONG g_no_work;
 #endif
 
+static BOOLEAN
+sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb);
+
 BOOLEAN
 sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
+{
+#ifdef IS_STORPORT
+    BOOLEAN ret;
+
+    /*
+     * With concurrent channels StorPort does not hold the StartIo lock here,
+     * so the bus reset waits for StartIo calls already running before it
+     * resets the device.  The increment orders the read.
+     */
+    InterlockedIncrement(&dev_ext->starts_busy);
+    if (dev_ext->reset_in_progress) {
+        /*
+         * Complete it now: the bus reset only completes the requests it finds
+         * in the queues, so a request left outstanding here would never be
+         * completed.
+         */
+        InterlockedDecrement(&dev_ext->starts_busy);
+        Srb->SrbStatus = SRB_STATUS_BUS_RESET;
+        SP_COMPLETE_SRB(dev_ext, Srb);
+        return TRUE;
+    }
+    ret = sp_do_start_io(dev_ext, Srb);
+    InterlockedDecrement(&dev_ext->starts_busy);
+    return ret;
+#else
+    return sp_do_start_io(dev_ext, Srb);
+#endif
+}
+
+static BOOLEAN
+sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
 {
     uint32_t i;
     BOOLEAN do_status;
@@ -67,6 +101,18 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
             RPRINTK(DPRTL_TRC,
                 ("%s %x: SCSIOP_READ_CAPACITY(16)\n",
                  VIRTIO_SP_DRIVER_NAME, Srb->TargetId));
+
+            /*
+             * 0x9E is SERVICE ACTION IN(16).  Only READ CAPACITY(16) is
+             * supported; GET LBA STATUS and the others must be rejected,
+             * not answered with READ CAPACITY data.
+             */
+            if (Srb->Cdb[0] == SCSIOP_READ_CAPACITY16
+                    && ((PCDB)&Srb->Cdb[0])->READ_CAPACITY16.ServiceAction
+                        != SERVICE_ACTION_READ_CAPACITY16) {
+                Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+                break;
+            }
 
             info = &dev_ext->info;
             last_sector =
@@ -103,6 +149,34 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                     break;
                 }
 
+#if (NTDDI_VERSION >= NTDDI_WIN8)
+                {
+                    READ_CAPACITY16_DATA rc16 = {0};
+                    ULONG len;
+
+                    REVERSE_BYTES_QUAD(&rc16.LogicalBlockAddress.QuadPart,
+                                       &last_sector);
+                    REVERSE_BYTES(&rc16.BytesPerBlock, &info->blk_size);
+                    /*
+                     * Report the physical block size and alignment from the
+                     * topology config (VIRTIO_BLK_F_TOPOLOGY; zero without
+                     * it) and LBPME when discard is supported.
+                     */
+                    rc16.LogicalPerPhysicalExponent =
+                        info->physical_block_exp & 0xf;
+                    /* virtio alignment_offset is 8 bits, in blocks. */
+                    rc16.LowestAlignedBlock_MSB = 0;
+                    rc16.LowestAlignedBlock_LSB = info->alignment_offset;
+                    rc16.LBPME = IS_BIT_SET(dev_ext->features,
+                                            VIRTIO_BLK_F_DISCARD) ? 1 : 0;
+                    rc16.LBPRZ = 0;
+
+                    len = min(Srb->DataTransferLength,
+                              (ULONG)sizeof(READ_CAPACITY16_DATA));
+                    memcpy(Srb->DataBuffer, &rc16, len);
+                    Srb->DataTransferLength = len;
+                }
+#else
                 REVERSE_BYTES_QUAD(
                     &((PREAD_CAPACITY_DATA_EX)
                         Srb->DataBuffer)->LogicalBlockAddress,
@@ -111,6 +185,7 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                     &((PREAD_CAPACITY_DATA_EX)
                         Srb->DataBuffer)->BytesPerBlock,
                     &info->blk_size);
+#endif
             }
 
             RPRINTK(DPRTL_TRC,
@@ -194,6 +269,10 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
             Srb->SrbStatus = virtio_blk_mode_sense(dev_ext, Srb);
             break;
 
+        case SCSIOP_MODE_SELECT:
+            Srb->SrbStatus = virtio_blk_mode_select(dev_ext, Srb);
+            break;
+
         case SCSIOP_REPORT_LUNS: {
             uint8_t *data;
 
@@ -215,10 +294,17 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                                 VIRTIO_SP_DRIVER_NAME));
             Srb->SrbStatus = SRB_STATUS_PENDING;
             Srb->ScsiStatus = SCSISTAT_GOOD;
-            do_status = virtio_blk_do_flush(dev_ext, Srb);
+            do_status = virtio_blk_do_flush(dev_ext, Srb,
+                virtio_sp_get_queue_index(dev_ext, Srb));
 #ifdef IS_STORPORT
             if (do_status == FALSE) {
-                Srb->SrbStatus = SRB_STATUS_ERROR;
+                /*
+                 * SRB_STATUS_BUSY when all request queues are full,
+                 * SRB_STATUS_BUS_RESET during a bus reset.
+                 */
+                if (Srb->SrbStatus == SRB_STATUS_PENDING) {
+                    Srb->SrbStatus = SRB_STATUS_ERROR;
+                }
                 PRINTK(("%s: SYNCHRONIZE_CACHE flush fail\n",
                         VIRTIO_SP_DRIVER_NAME));
                 break;
@@ -240,7 +326,13 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
             Srb->ScsiStatus = SCSISTAT_GOOD;
             do_status = virtio_blk_do_unmap(dev_ext, Srb);
             if (do_status == FALSE) {
-                Srb->SrbStatus = SRB_STATUS_ERROR;
+                /*
+                 * Keep SRB_STATUS_INVALID_REQUEST for a bad unmap list and
+                 * SRB_STATUS_BUSY when all request queues are full.
+                 */
+                if (Srb->SrbStatus == SRB_STATUS_PENDING) {
+                    Srb->SrbStatus = SRB_STATUS_ERROR;
+                }
                 PRINTK(("%s: SCSIOP_UNMAP failed\n",
                         VIRTIO_SP_DRIVER_NAME));
                 break;
@@ -284,10 +376,13 @@ sp_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
         /* SrbStatus set when complete. */
         Srb->SrbStatus = SRB_STATUS_PENDING;
         Srb->ScsiStatus = SCSISTAT_GOOD;
-        do_status = virtio_blk_do_flush(dev_ext, Srb);
+        do_status = virtio_blk_do_flush(dev_ext, Srb,
+            virtio_sp_get_queue_index(dev_ext, Srb));
 #ifdef IS_STORPORT
         if (do_status == FALSE) {
-            Srb->SrbStatus = SRB_STATUS_ERROR;
+            if (Srb->SrbStatus == SRB_STATUS_PENDING) {
+                Srb->SrbStatus = SRB_STATUS_ERROR;
+            }
             break;
         }
         return TRUE;
@@ -487,8 +582,7 @@ sp_build_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
             dev_ext, NULL, &srb_ext->vbr.status, &len);
         srb_ext->sg[el].phys_addr = pa.QuadPart;
         srb_ext->sg[el].len = sizeof(srb_ext->vbr.status);
-        srb_ext->force_unit_access = virtio_is_feature_enabled(
-            dev_ext->features, VIRTIO_BLK_F_FLUSH)
+        srb_ext->force_unit_access = dev_ext->writeback_cache
                 ? (cdb->CDB10.ForceUnitAccess == 1)
                 : FALSE;
 #ifdef DBG
@@ -498,6 +592,12 @@ sp_build_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 #endif
         break;
     default:
+        /*
+         * The SRB extension is reused.  A write-through write that failed
+         * leaves force_unit_access set, so clear it here or the completion
+         * would issue an extra flush for this request.
+         */
+        srb_ext->force_unit_access = FALSE;
         srb->SrbStatus = SRB_STATUS_SUCCESS;
         break;
     }
@@ -518,6 +618,84 @@ sp_reset_bus(virtio_sp_dev_ext_t *dev_ext, ULONG PathId)
 
     RPRINTK(DPRTL_ON, ("%s %s: In\n", VIRTIO_SP_DRIVER_NAME, __func__));
     VBIF_SET_FLAG(dev_ext->sp_locks, (BLK_RBUS_L | BLK_SIO_L));
+#ifdef IS_STORPORT
+    {
+        KLOCK_QUEUE_HANDLE lh;
+        ULONG i;
+        BOOLEAN reset_ok;
+
+        /*
+         * StorPort calls the bus reset after a request timed out.  The miniport
+         * must hand back every outstanding request, otherwise a request the
+         * device never completes stays outstanding forever (shutdown blocked
+         * in NtfsWaitOnIo, Driver Verifier bugcheck 0xC4/0x115).
+         * 1. Complete what the device already finished (lost interrupt).
+         * 2. Reset the device so that it releases the remaining descriptors.
+         * 3. Take every request still in a queue back from the queue and
+         *    complete it with SRB_STATUS_BUS_RESET.
+         * Every request is completed exactly once, by the miniport.  Do not
+         * use StorPortCompleteRequest here: it also completes requests that
+         * step 1 already completed but StorPort has not processed yet, and
+         * such a double completion leaves the unit's outstanding count too
+         * high, so StorPort stops sending requests to the disk for good.
+         * Requests that arrive while the reset runs are completed with
+         * SRB_STATUS_BUS_RESET by StartIo (sp_start_io) and by
+         * virtio_blk_add_request.
+         */
+        for (i = 0; i < dev_ext->num_queues; i++) {
+            virtio_sp_complete_cmd(dev_ext, 1, i, TRUE);
+        }
+        /*
+         * Keep the completion paths and the submit paths off the queues
+         * while they are rebuilt, and let completions already past the lock
+         * finish so that no request is completed twice.
+         */
+        for (i = 0; i < dev_ext->num_queues; i++) {
+            KeAcquireInStackQueuedSpinLockAtDpcLevel(
+                &dev_ext->requestq_lock[i], &lh);
+            dev_ext->reset_in_progress = TRUE;
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+        }
+        while (InterlockedCompareExchange(&dev_ext->completions_busy, 0, 0)
+               || InterlockedCompareExchange(&dev_ext->starts_busy, 0, 0)) {
+            YieldProcessor();
+        }
+        VIRTIO_DEVICE_RESET(&dev_ext->vdev);
+        for (i = 0; i < dev_ext->num_queues; i++) {
+            virtio_blk_req_t *vbr;
+            PSCSI_REQUEST_BLOCK srb;
+
+            while ((vbr = vq_detach_unused_buf(dev_ext->vq[i])) != NULL) {
+                srb = (PSCSI_REQUEST_BLOCK)vbr->req;
+                srb->SrbStatus = SRB_STATUS_BUS_RESET;
+                SP_COMPLETE_SRB(dev_ext, srb);
+            }
+        }
+        reset_ok = virtio_sp_reset_device(dev_ext);
+        if (reset_ok == FALSE) {
+            /*
+             * Stay gated: StartIo completes every request with
+             * SRB_STATUS_BUS_RESET.
+             */
+            PRINTK(("%s %s: device reset failed\n",
+                    VIRTIO_SP_DRIVER_NAME, __func__));
+        } else {
+            for (i = 0; i < dev_ext->num_queues; i++) {
+                KeAcquireInStackQueuedSpinLockAtDpcLevel(
+                    &dev_ext->requestq_lock[i], &lh);
+                dev_ext->reset_in_progress = FALSE;
+                KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            }
+            /*
+             * An interrupt taken while gated left its queue masked: run one
+             * normal completion pass, which re-enables it.
+             */
+            for (i = 0; i < dev_ext->num_queues; i++) {
+                virtio_sp_complete_cmd(dev_ext, 1, i, FALSE);
+            }
+        }
+    }
+#endif
     SP_NEXT_REQUEST(NextRequest, dev_ext);
     VBIF_CLEAR_FLAG(dev_ext->sp_locks, (BLK_RBUS_L | BLK_SIO_L));
     RPRINTK(DPRTL_ON, ("%s %s: Out\n", VIRTIO_SP_DRIVER_NAME, __func__));
@@ -536,6 +714,7 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
     LIST_ENTRY srb_complete_list;
     KLOCK_QUEUE_HANDLE lh;
     unsigned int len;
+    BOOLEAN busy = FALSE;
 
     DPRINTK(DPRTL_INT | DPRTL_PWR, ("%s %s: qidx %d\n",
                         VIRTIO_SP_DRIVER_NAME, __func__, qidx));
@@ -548,6 +727,13 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
         DPRINTK(DPRTL_PWR, ("  checking for work on %d\n", qidx));
         KeAcquireInStackQueuedSpinLockAtDpcLevel(
             &dev_ext->requestq_lock[qidx], &lh);
+        if (dev_ext->reset_in_progress) {
+            /* The bus reset owns the queues and completes their requests. */
+            KeReleaseInStackQueuedSpinLockFromDpcLevel(&lh);
+            return TRUE;
+        }
+        InterlockedIncrement(&dev_ext->completions_busy);
+        busy = TRUE;
         while ((vbr = vq_get_buf(dev_ext->vq[qidx], &len)) != NULL) {
             InsertTailList(&srb_complete_list, &vbr->list_entry);
         }
@@ -577,18 +763,36 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
 
             if (vbr->out_hdr.type == VIRTIO_BLK_T_FLUSH) {
                 dev_ext->op_mode &= ~OP_MODE_FLUSH;
-            } else if (vbr->out_hdr.type & VIRTIO_BLK_T_GET_ID) {
+            } else if (vbr->out_hdr.type
+                       == (VIRTIO_BLK_T_GET_ID | VIRTIO_BLK_T_IN)) {
+                /*
+                 * Compare the whole type: DISCARD (11) and WRITE_ZEROES (13)
+                 * also have the GET_ID bit set.
+                 */
                 RPRINTK(DPRTL_ON, ("%s: status %x, sn %s\n",
                          __func__, srb->SrbStatus, dev_ext->sn));
                 virtio_blk_fill_sn(dev_ext, srb);
             }
 #ifdef IS_STORPORT
-            if (srb_ext->force_unit_access == TRUE) {
+            /*
+             * FUA is emulated with a flush after the write.  The flush reuses
+             * vbr.status, so only issue it when the write succeeded, otherwise
+             * a failed write would complete with the flush's success status.
+             */
+            if (srb_ext->force_unit_access == TRUE
+                    && srb->SrbStatus == SRB_STATUS_SUCCESS) {
                 srb_ext->force_unit_access = FALSE;
                 srb->SrbStatus = SRB_STATUS_PENDING;
                 DPRINTK(DPRTL_PWR, ("Flush doing another flush on %d\n", qidx));
-                if (virtio_blk_do_flush(dev_ext, srb) == FALSE) {
-                    srb->SrbStatus = SRB_STATUS_ERROR;
+                /*
+                 * Start with the queue the write completed on; it has a free
+                 * slot.  If every queue is full the write completes with
+                 * SRB_STATUS_BUSY and StorPort retries it.
+                 */
+                if (virtio_blk_do_flush(dev_ext, srb, qidx) == FALSE) {
+                    if (srb->SrbStatus == SRB_STATUS_PENDING) {
+                        srb->SrbStatus = SRB_STATUS_ERROR;
+                    }
                     SP_COMPLETE_SRB(dev_ext, srb);
                 }
             } else {
@@ -625,6 +829,9 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
         }
     }
 #endif
+    if (busy) {
+        InterlockedDecrement(&dev_ext->completions_busy);
+    }
     DPRINTK(DPRTL_PWR, ("%s %s: out qidx %d\n",
                         VIRTIO_SP_DRIVER_NAME, __func__, qidx));
     return TRUE;

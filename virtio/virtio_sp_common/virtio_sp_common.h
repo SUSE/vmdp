@@ -40,6 +40,9 @@
 
 #define VSP_QUEUE_DEPTH_NOT_SET -1
 
+/* Requests to wait for after StorPortBusy when every request queue is full. */
+#define VSP_BUSY_REQUESTS_TO_COMPLETE 2
+
 #define PVCTRL_QDEPTH_STR "qdepth"
 #define PVCTRL_PACKED_RINGS_STR "PackedRings"
 
@@ -108,6 +111,7 @@ BOOLEAN sp_start_io(virtio_sp_dev_ext_t *dev_ext,
 BOOLEAN sp_build_io(virtio_sp_dev_ext_t *dev_ext,
     PSCSI_REQUEST_BLOCK Srb);
 BOOLEAN sp_reset_bus(virtio_sp_dev_ext_t *dev_ext, ULONG PathId);
+BOOLEAN virtio_sp_reset_device(virtio_sp_dev_ext_t *dev_ext);
 BOOLEAN sp_interrupt(IN PVOID dev_ext);
 SCSI_ADAPTER_CONTROL_STATUS sp_adapter_control(
     IN PVOID dev_ext,
@@ -132,6 +136,8 @@ BOOLEAN sp_enable_int_callback(virtio_sp_dev_ext_t *dev_ext);
 BOOLEAN sp_disable_int_callback(virtio_sp_dev_ext_t *dev_ext);
 #endif
 
+ULONG virtio_sp_get_queue_index(virtio_sp_dev_ext_t *dev_ext,
+                                SCSI_REQUEST_BLOCK *srb);
 BOOLEAN virtio_scsi_do_cmd(virtio_sp_dev_ext_t *dev_ext,
     SCSI_REQUEST_BLOCK *srb);
 
