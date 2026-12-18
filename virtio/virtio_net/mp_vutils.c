@@ -100,6 +100,9 @@ vnif_report_link_status(PVNIF_ADAPTER adapter)
 
         DPRINTK(DPRTL_ON, ("%s: indicate status %x.\n", __func__, link_up));
         VNIFIndicateLinkStatus(adapter, link_up);
+        if (link_up && VNIF_IS_READY(adapter)) {
+            vnif_kick_paths(adapter);
+        }
     }
     if (virtio_is_feature_enabled(adapter->u.v.features,
                                   VIRTIO_NET_F_GUEST_ANNOUNCE)

@@ -156,6 +156,34 @@ vnif_call_txrx_interrupt_dpc(PVNIF_ADAPTER adapter)
     }
 }
 
+/*
+ * Interrupts that arrive while the adapter is not ready mask their queue
+ * without requesting the poll, and the TX drain leaves queued sends in
+ * send_wait_queue.  Once ready again, service every path: an empty pass
+ * costs nothing, a missed one wedges the queue.
+ */
+void
+vnif_kick_paths(PVNIF_ADAPTER adapter)
+{
+#if NDIS_SUPPORT_NDIS685
+    UINT i;
+
+    if (adapter->b_use_ndis_poll == TRUE) {
+        for (i = 0; i < adapter->num_paths; i++) {
+            /* With a shared poll context, the RX poll also serves TX. */
+            if (adapter->path[i].rx_poll_context.nph != NULL) {
+                NdisRequestPoll(adapter->path[i].rx_poll_context.nph, NULL);
+            }
+            if (adapter->path[i].tx_poll_context.nph != NULL) {
+                NdisRequestPoll(adapter->path[i].tx_poll_context.nph, NULL);
+            }
+        }
+        return;
+    }
+#endif
+    vnif_call_txrx_interrupt_dpc(adapter);
+}
+
 VOID
 vnif_rx_path_dpc(
   IN PKDPC Dpc,
