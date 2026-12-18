@@ -724,7 +724,12 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
 
             if (vbr->out_hdr.type == VIRTIO_BLK_T_FLUSH) {
                 dev_ext->op_mode &= ~OP_MODE_FLUSH;
-            } else if (vbr->out_hdr.type & VIRTIO_BLK_T_GET_ID) {
+            } else if (vbr->out_hdr.type
+                       == (VIRTIO_BLK_T_GET_ID | VIRTIO_BLK_T_IN)) {
+                /*
+                 * Compare the whole type: DISCARD (11) and WRITE_ZEROES (13)
+                 * also have the GET_ID bit set.
+                 */
                 RPRINTK(DPRTL_ON, ("%s: status %x, sn %s\n",
                          __func__, srb->SrbStatus, dev_ext->sn));
                 virtio_blk_fill_sn(dev_ext, srb);
