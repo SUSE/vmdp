@@ -149,6 +149,34 @@ sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                     break;
                 }
 
+#if (NTDDI_VERSION >= NTDDI_WIN8)
+                {
+                    READ_CAPACITY16_DATA rc16 = {0};
+                    ULONG len;
+
+                    REVERSE_BYTES_QUAD(&rc16.LogicalBlockAddress.QuadPart,
+                                       &last_sector);
+                    REVERSE_BYTES(&rc16.BytesPerBlock, &info->blk_size);
+                    /*
+                     * Report the physical block size and alignment from the
+                     * topology config (VIRTIO_BLK_F_TOPOLOGY; zero without
+                     * it) and LBPME when discard is supported.
+                     */
+                    rc16.LogicalPerPhysicalExponent =
+                        info->physical_block_exp & 0xf;
+                    /* virtio alignment_offset is 8 bits, in blocks. */
+                    rc16.LowestAlignedBlock_MSB = 0;
+                    rc16.LowestAlignedBlock_LSB = info->alignment_offset;
+                    rc16.LBPME = IS_BIT_SET(dev_ext->features,
+                                            VIRTIO_BLK_F_DISCARD) ? 1 : 0;
+                    rc16.LBPRZ = 0;
+
+                    len = min(Srb->DataTransferLength,
+                              (ULONG)sizeof(READ_CAPACITY16_DATA));
+                    memcpy(Srb->DataBuffer, &rc16, len);
+                    Srb->DataTransferLength = len;
+                }
+#else
                 REVERSE_BYTES_QUAD(
                     &((PREAD_CAPACITY_DATA_EX)
                         Srb->DataBuffer)->LogicalBlockAddress,
@@ -157,6 +185,7 @@ sp_do_start_io(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK Srb)
                     &((PREAD_CAPACITY_DATA_EX)
                         Srb->DataBuffer)->BytesPerBlock,
                     &info->blk_size);
+#endif
             }
 
             RPRINTK(DPRTL_TRC,
