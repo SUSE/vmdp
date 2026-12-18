@@ -153,6 +153,21 @@ vring_add_buf_indirect(virtio_queue_t *vq_common,
     if (!pa) {
         return -1;
     }
+    if (out + in == 0) {
+        PRINTK(("%s: out + in == 0!\n",  __func__));
+        return -1;
+    }
+    /*
+     * An indirect buffer still takes one descriptor in the ring.  Without a
+     * free one, free_head is not a free descriptor: using it would overwrite
+     * a request the device owns and make more requests available than the
+     * ring holds, while the -1 return tells the caller nothing was added.
+     */
+    if (vq->num_free < 1) {
+        DPRINTK(DPRTL_UNEXPD, ("%s: ring %d full\n", __func__,
+                               vq_common->qidx));
+        return -1;
+    }
     /* Transfer entries from the sg list into the indirect page */
     for (i = 0; i < out; i++) {
         vr_desc[i].addr = sg->phys_addr;
