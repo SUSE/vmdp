@@ -242,6 +242,14 @@ typedef struct _vbif_srb_extension {
 #ifndef IS_STORPORT
     BOOLEAN         notify_next;
 #endif
+#if (NTDDI_VERSION >= NTDDI_WIN8)
+    /*
+     * Discard ranges belong to the request: a single table in the device
+     * extension is overwritten by a concurrent UNMAP while the device is still
+     * reading it.
+     */
+    virtio_blk_discard_write_zeroes_t blk_discard[VIRTIO_BLK_MAX_DISCARD];
+#endif
 } vbif_srb_ext_t, virtio_sp_srb_ext_t;
 
 typedef struct _virtio_sp_dev_ext {
@@ -272,6 +280,11 @@ typedef struct _virtio_sp_dev_ext {
 #endif
     ULONG           num_affinity;
     KSPIN_LOCK      *requestq_lock;
+    /* Set under every requestq_lock while the bus reset rebuilds the queues. */
+    volatile BOOLEAN reset_in_progress;
+    /* Completions and StartIo calls in progress, waited for by the reset. */
+    volatile LONG   completions_busy;
+    volatile LONG   starts_busy;
     BOOLEAN         msi_enabled;
     BOOLEAN         msix_uses_one_vector;
     BOOLEAN         indirect;
@@ -281,9 +294,6 @@ typedef struct _virtio_sp_dev_ext {
     uint32_t        num_phys_breaks;
     uint32_t        max_xfer_len;
     CHAR            sn[VIRTIO_BLK_SERIAL_STRLEN];
-#if (NTDDI_VERSION >= NTDDI_WIN8)
-    virtio_blk_discard_write_zeroes_t blk_discard[VIRTIO_BLK_MAX_DISCARD];
-#endif
 #ifdef DBG
     uint32_t        sp_locks;
     uint32_t        cpu_locks;
