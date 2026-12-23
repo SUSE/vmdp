@@ -421,7 +421,11 @@ vnif_set_guest_features(PVNIF_ADAPTER adapter)
             && virtio_is_feature_enabled(adapter->u.v.features,
                                   VIRTIO_NET_F_CSUM)) {
         virtio_feature_enable(guest_features, VIRTIO_NET_F_CSUM);
-        virtio_feature_enable(guest_features, VIRTIO_NET_F_GUEST_CSUM);
+        /* Unoffered GUEST_CSUM: RX checksums are verified in software. */
+        if (virtio_is_feature_enabled(adapter->u.v.features,
+                                      VIRTIO_NET_F_GUEST_CSUM)) {
+            virtio_feature_enable(guest_features, VIRTIO_NET_F_GUEST_CSUM);
+        }
     }
 
     if (adapter->lso_enabled & (VNIF_LSOV1_ENABLED | VNIF_LSOV2_ENABLED)) {
