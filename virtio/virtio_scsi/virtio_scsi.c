@@ -48,25 +48,46 @@ virtio_scsi_complete_request(virtio_sp_dev_ext_t *dev_ext,
             switch (srb->Cdb[2]) {
             case VPD_SUPPORTED_PAGES: {
                 PVPD_SUPPORTED_PAGES_PAGE rbuf;
+                ULONG hdr;
+                ULONG size;
+                ULONG n;
 
+                /* Only parse what the device returned, within the buffer. */
+                hdr = FIELD_OFFSET(VPD_SUPPORTED_PAGES_PAGE,
+                                   SupportedPageList);
+                if ((SRB_STATUS(srb->SrbStatus) != SRB_STATUS_SUCCESS
+                        && SRB_STATUS(srb->SrbStatus)
+                            != SRB_STATUS_DATA_OVERRUN)
+                        || srb->DataBuffer == NULL
+                        || srb->DataTransferLength < hdr) {
+                    break;
+                }
                 rbuf = (PVPD_SUPPORTED_PAGES_PAGE)
                     srb->DataBuffer;
+                n = min(rbuf->PageLength, srb->DataTransferLength - hdr);
 
                 RPRINTK(DPRTL_ON, ("%s: Supported Pages: ",
                                    VIRTIO_SP_DRIVER_NAME));
                 dev_ext->inquiry_supported = FALSE;
-                for (i = 0; i < rbuf->PageLength; i++) {
+                for (i = 0; i < (int)n; i++) {
                     RPRINTK(DPRTL_ON, ("%x ", rbuf->SupportedPageList[i]));
                     if (rbuf->SupportedPageList[i] == VPD_SERIAL_NUMBER) {
                         dev_ext->inquiry_supported = TRUE;
                     }
                 }
                 RPRINTK(DPRTL_ON, ("\n"));
-                if (!dev_ext->inquiry_supported) {
+                size = ((vscsi_srb_ext_t *)srb->SrbExtension)->Xfer;
+                if (size == 0) {
+                    size = srb->DataTransferLength;
+                }
+                if (!dev_ext->inquiry_supported && n == rbuf->PageLength
+                        && n < 0xff && hdr + n < size) {
                     RPRINTK(DPRTL_ON, ("%s: Adding VPD_SERIAL_NUMBER support\n",
                             VIRTIO_SP_DRIVER_NAME));
                     rbuf->PageLength++;
-                    rbuf->SupportedPageList[i] = VPD_SERIAL_NUMBER;
+                    rbuf->SupportedPageList[n] = VPD_SERIAL_NUMBER;
+                    srb->DataTransferLength = max(srb->DataTransferLength,
+                                                  hdr + n + 1);
                 }
                 break;
             }
