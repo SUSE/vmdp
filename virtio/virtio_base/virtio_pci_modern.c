@@ -222,6 +222,8 @@ virtio_dev_modern_set_status(virtio_device_t *vdev, uint8_t status)
 
 static void virtio_dev_modern_reset(virtio_device_t *vdev)
 {
+    uint8_t status;
+
     /* 0 status means a reset. */
     virtio_iowrite8((ULONG_PTR)&vdev->common->device_status, 0);
 
@@ -231,7 +233,14 @@ static void virtio_dev_modern_reset(virtio_device_t *vdev)
      * This will flush out the status write, and flush in device writes,
      * including MSI-X interrupts, if any.
      */
-    while (virtio_ioread8((ULONG_PTR)&vdev->common->device_status)) {
+    while ((status = virtio_ioread8((ULONG_PTR)&vdev->common->device_status))
+            != 0) {
+        /* A removed device reads all ones and would never return 0. */
+        if (status == 0xff) {
+            PRINTK(("%s %s: device not present, reset not completed\n",
+                    vdev->drv_name, __func__));
+            break;
+        }
         virtio_sleep(1);
     }
 }
