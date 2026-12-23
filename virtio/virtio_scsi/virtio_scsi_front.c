@@ -99,7 +99,18 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
     RPRINTK(DPRTL_INIT, ("\tmax_lun: %d\n",
                          dev_ext->scsi_config.max_lun));
 
+    /* Stay within the segments and sectors the device takes per command. */
     dev_ext->num_phys_breaks = MAX_PHYS_SEGMENTS;
+    if (dev_ext->scsi_config.seg_max > 0
+            && dev_ext->scsi_config.seg_max < dev_ext->num_phys_breaks) {
+        dev_ext->num_phys_breaks = dev_ext->scsi_config.seg_max;
+    }
+    if (dev_ext->scsi_config.max_sectors > 0
+            && dev_ext->scsi_config.max_sectors / (PAGE_SIZE / 512) + 1
+                < dev_ext->num_phys_breaks) {
+        dev_ext->num_phys_breaks =
+            dev_ext->scsi_config.max_sectors / (PAGE_SIZE / 512) + 1;
+    }
 }
 
 void
