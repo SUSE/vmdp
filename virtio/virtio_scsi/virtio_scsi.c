@@ -668,7 +668,11 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                                            &len)) != NULL) {
             evt = &event_node->event;
             RPRINTK(DPRTL_ON, ("VioScsiInterruptevent event %x\n", evt->event));
-            switch (evt->event) {
+            /* Events were dropped (no buffer posted): rescan the bus. */
+            if (evt->event & VIRTIO_SCSI_T_EVENTS_MISSED) {
+                SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
+            }
+            switch (evt->event & ~VIRTIO_SCSI_T_EVENTS_MISSED) {
             case VIRTIO_SCSI_T_NO_EVENT:
                break;
             case VIRTIO_SCSI_T_TRANSPORT_RESET:
