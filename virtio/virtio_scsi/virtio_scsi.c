@@ -549,7 +549,7 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                 keep_len = TRUE;
                 break;
             case VIRTIO_SCSI_S_TRANSPORT_FAILURE:
-                PRINTK(("%s: VIRTIO_SCSI_S_TRANSPORT_FAILURE\n"
+                PRINTK(("%s: VIRTIO_SCSI_S_TRANSPORT_FAILURE\n",
                          VIRTIO_SP_DRIVER_NAME));
                 srb->SrbStatus = SRB_STATUS_ERROR;
                 break;
