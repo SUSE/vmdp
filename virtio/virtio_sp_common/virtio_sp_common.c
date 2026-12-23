@@ -1360,8 +1360,8 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                  + sizeof(void *) * max_queues
                  + sizeof(virtio_queue_t *) * max_queues
                  + sizeof(KSPIN_LOCK) * max_queues
-                 + total_srb_ext_size
-                 + total_event_node_size
+                 + total_dpc_size
+                 + total_pmsg_size
              ));
     if (ring_va == (ULONG_PTR)NULL) {
         PRINTK(("%s %s: failed to get get_uncached_extension\n",
