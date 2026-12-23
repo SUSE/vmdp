@@ -91,7 +91,6 @@
 
 #define SECTOR_SIZE             512
 #define SECTOR_SHIFT            9
-#define MAX_DISCARD_SEGMENTS    256u
 
 #ifdef IS_STORPORT
 #define MAX_PHYS_SEGMENTS       254

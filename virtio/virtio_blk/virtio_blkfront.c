@@ -81,8 +81,9 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
             dev_ext->info.max_discard_sectors = UINT_MAX;
         }
 
-        if (dev_ext->info.max_discard_seg >= MAX_DISCARD_SEGMENTS) {
-            dev_ext->info.max_discard_seg = MAX_DISCARD_SEGMENTS -1;
+        /* virtio_blk_do_unmap takes at most VIRTIO_BLK_MAX_DISCARD. */
+        if (dev_ext->info.max_discard_seg > VIRTIO_BLK_MAX_DISCARD) {
+            dev_ext->info.max_discard_seg = VIRTIO_BLK_MAX_DISCARD;
         }
     }
 #endif
