@@ -41,7 +41,11 @@ virtio_scsi_complete_request(virtio_sp_dev_ext_t *dev_ext,
 
     if (cdb->CDB6GENERIC.OperationCode == SCSIOP_INQUIRY) {
 
-        SP_SET_QUEUE_DEPTH(dev_ext, srb);
+        if (dev_ext->queue_depth) {
+            /* Per LUN depth covers all request queues, not just one. */
+            SP_SET_QUEUE_DEPTH_VAL(dev_ext, srb,
+                                   dev_ext->queue_depth * dev_ext->num_queues);
+        }
 
         if (srb->Cdb[1] & 1) {
             /* The EVPD bit is set.  Check which page to return. */

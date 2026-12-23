@@ -183,8 +183,8 @@ virtio_sp_initialize(virtio_sp_dev_ext_t *dev_ext)
         }
     }
 
-    qdepth = dev_ext->indirect ? dev_ext->vq[0]->num :
-                dev_ext->vq[0]->num / VIRTIO_SP_MAX_SGL_ELEMENTS;
+    qdepth = dev_ext->indirect ? dev_ext->vq[VIRTIO_SCSI_QUEUE_REQUEST]->num :
+        dev_ext->vq[VIRTIO_SCSI_QUEUE_REQUEST]->num / VIRTIO_SP_MAX_SGL_ELEMENTS;
     if (dev_ext->queue_depth > qdepth) {
         dev_ext->queue_depth = qdepth;
         PRINTK(("\tusing default queue depth: %d\n", dev_ext->queue_depth));
