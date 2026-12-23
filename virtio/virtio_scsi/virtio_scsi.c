@@ -483,7 +483,9 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
     LIST_ENTRY srb_complete_list;
     KLOCK_QUEUE_HANDLE lh;
     unsigned int len;
+    ULONG xfer;
     int cnt;
+    BOOLEAN keep_len;
     BOOLEAN int_serviced = TRUE;
 
     VBIF_SET_FLAG(dev_ext->sp_locks, (BLK_ISR_L));
@@ -511,11 +513,14 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
             DPRINTK(DPRTL_INT, ("  func %x cmd %x\n",
                                 srb->Function, srb->Cdb[0]));
 
+            keep_len = FALSE;
             switch (resp->response) {
             case VIRTIO_SCSI_S_OK:
                 srb->ScsiStatus = resp->status;
                 srb->SrbStatus = (resp->status == SCSISTAT_GOOD) ?
                     SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
+                keep_len = resp->status == SCSISTAT_BUSY
+                    || resp->status == SCSISTAT_QUEUE_FULL;
                 break;
             case VIRTIO_SCSI_S_UNDERRUN:
                 dev_ext->underruns++;
@@ -541,6 +546,7 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
             case VIRTIO_SCSI_S_BUSY:
                 PRINTK(("%s: VIRTIO_SCSI_S_BUSY\n", VIRTIO_SP_DRIVER_NAME));
                 srb->SrbStatus = SRB_STATUS_BUSY;
+                keep_len = TRUE;
                 break;
             case VIRTIO_SCSI_S_TRANSPORT_FAILURE:
                 PRINTK(("%s: VIRTIO_SCSI_S_TRANSPORT_FAILURE\n"
@@ -577,8 +583,20 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                          srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
                      }
                 }
-                /* No data transferred on error. */
-                srb->DataTransferLength = 0;
+                if (srb->SrbStatus == SRB_STATUS_DATA_OVERRUN) {
+                    /* Residual counted from the buffers given to the device. */
+                    xfer = srb_ext->Xfer ?
+                        min(srb->DataTransferLength, srb_ext->Xfer) :
+                        srb->DataTransferLength;
+                    srb->DataTransferLength = xfer > resp->resid ?
+                        xfer - resp->resid : 0;
+                } else if (!keep_len) {
+                    /*
+                     * No data transferred on error.  StorPort retries a busy
+                     * request without restoring its length: keep it.
+                     */
+                    srb->DataTransferLength = 0;
+                }
             } else if (srb_ext->Xfer
                        && srb->DataTransferLength > srb_ext->Xfer) {
                 srb->DataTransferLength = srb_ext->Xfer;
