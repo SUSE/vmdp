@@ -1178,19 +1178,14 @@ virtio_sp_init_num_queues(virtio_sp_dev_ext_t *dev_ext, ULONG *max_queues)
             num_cpus = KeQueryActiveProcessorCount(NULL);
             max_cpus = KeQueryMaximumProcessorCount();
 #endif
-            if (dev_ext->num_queues < num_cpus) {
-                PRINTK(("%s %s: < num_cpus num_queues %d\n",
-                        VIRTIO_SP_DRIVER_NAME, __func__, dev_ext->num_queues));
-                dev_ext->num_queues = 1;
-            } else {
 #if (NTDDI_VERSION > NTDDI_WIN7)
+            /* At most one queue per CPU; fewer queues are shared by CPUs. */
+            if (dev_ext->num_queues > num_cpus) {
                 dev_ext->num_queues = (USHORT)num_cpus;
-#else
-                dev_ext->num_queues = 1;
-                PRINTK(("%s %s: < else num_cpus num_queues %d\n",
-                        VIRTIO_SP_DRIVER_NAME, __func__, dev_ext->num_queues));
-#endif
             }
+#else
+            dev_ext->num_queues = 1;
+#endif
             *max_queues = min(max_cpus, dev_ext->num_queues);
         }
     } else {
