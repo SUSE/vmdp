@@ -115,16 +115,15 @@ should_checksum_tx(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nb_list,
 
 /*
  * Neither virtio nor the Xen backend offload the IPv4 header checksum:
- * fill it in the copied frame when the stack asked for it.
+ * fill it in the copied frame whenever the NBL asks for it, even when the
+ * offload is not enabled (NDISTest 6.5 SingleEtherType on Server 2025 sends
+ * such frames and drops them on receive if the field is left at zero).
  */
 static __inline BOOLEAN
-vnif_wants_ip_chksum(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nb_list)
+vnif_wants_ip_chksum(PNET_BUFFER_LIST nb_list)
 {
     PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO info;
 
-    if (!(adapter->cur_tx_tasks & VNIF_CHKSUM_IPV4_IP)) {
-        return FALSE;
-    }
     info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
         &(NET_BUFFER_LIST_INFO(nb_list, TcpIpChecksumNetBufferListInfo)));
     return info->Transmit.IsIPv4 && info->Transmit.IpHeaderChecksum;
@@ -918,7 +917,7 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
     if (adapter->cur_tx_tasks) {
         send_status = should_checksum_tx(adapter, nb_list, &flags);
     }
-    ip_chksum = vnif_wants_ip_chksum(adapter, nb_list);
+    ip_chksum = vnif_wants_ip_chksum(nb_list);
 
     tcb = NULL;
     for (;
