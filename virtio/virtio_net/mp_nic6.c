@@ -126,7 +126,8 @@ vnif_wants_ip_chksum(PNET_BUFFER_LIST nb_list)
 
     info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
         &(NET_BUFFER_LIST_INFO(nb_list, TcpIpChecksumNetBufferListInfo)));
-    return info->Transmit.IsIPv4 && info->Transmit.IpHeaderChecksum;
+    /* Trust the frame, not IsIPv4: vnif_tx_ip_chksum checks the version. */
+    return info->Transmit.IpHeaderChecksum;
 }
 
 static __inline void
@@ -138,7 +139,8 @@ vnif_tx_ip_chksum(PVNIF_ADAPTER adapter, TCB *tcb)
         + adapter->buffer_offset
         + tcb->priority_vlan_adjust
         + ETH_HEADER_SIZE;
-    if (IP_INPLACE_HEADER_VERSION(ip_hdr) == IPV4) {
+    if (*(uint16_t *)(ip_hdr - sizeof(uint16_t)) == ETHER_TYPE_IPV4
+            && IP_INPLACE_HEADER_VERSION(ip_hdr) == IPV4) {
         calculate_ip_checksum(ip_hdr);
     }
 }
