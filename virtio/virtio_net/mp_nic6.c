@@ -127,7 +127,7 @@ vnif_wants_ip_chksum(PNET_BUFFER_LIST nb_list)
     info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
         &(NET_BUFFER_LIST_INFO(nb_list, TcpIpChecksumNetBufferListInfo)));
     /* Trust the frame, not IsIPv4: vnif_tx_ip_chksum checks the version. */
-    return info->Transmit.IpHeaderChecksum;
+    return info->Transmit.IpHeaderChecksum != 0;
 }
 
 static __inline void
