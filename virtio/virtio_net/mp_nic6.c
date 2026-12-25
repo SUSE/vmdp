@@ -1090,10 +1090,11 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
                                    dispatch_level);
             NET_BUFFER_LIST_NEXT_NBL(nb_list) = NULL;
             PRINTK(("VNIFSendNetBufferList: failed, now completing.\n"));
+            /* The lock release above returned to the caller's IRQL. */
             NdisMSendNetBufferListsComplete(
                 adapter->AdapterHandle,
                 nb_list,
-                NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL);
+                dispatch_level ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
             VNIF_ACQUIRE_SPIN_LOCK(&adapter->path[path_id].tx_path_lock,
                                    dispatch_level);
         } else {
@@ -2507,6 +2508,8 @@ vnif_complete_lost_sends(VNIF_ADAPTER *adapter)
                 NET_BUFFER_LIST_NEXT_NBL(nb_list) = NULL;
                 last_nb_list = nb_list;
             }
+            /* next_free may be stale from an earlier drain: free only this one. */
+            tcb->next_free = NULL;
             vnif_free_send_tcbs(adapter, tcb, p);
         }
         NdisReleaseSpinLock(&adapter->path[p].tx_path_lock);
@@ -2516,7 +2519,8 @@ vnif_complete_lost_sends(VNIF_ADAPTER *adapter)
         NdisMSendNetBufferListsComplete(
             adapter->AdapterHandle,
             complete_nb_lists,
-            (ULONG)NDIS_STATUS_SEND_ABORTED);
+            KeGetCurrentIrql() == DISPATCH_LEVEL
+                ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
     }
 }
 

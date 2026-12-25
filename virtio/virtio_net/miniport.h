@@ -490,6 +490,8 @@ typedef NDIS_TCP_LARGE_SEND_OFFLOAD_NET_BUFFER_LIST_INFO VNIF_GSO_INFO;
         (_gso).LsoV1TransmitComplete.TcpPayload = (_len);               \
     } else {                                                            \
         (_gso).LsoV2TransmitComplete.Reserved = 0;                      \
+        (_gso).LsoV2TransmitComplete.Type =                             \
+            NDIS_TCP_LARGE_SEND_OFFLOAD_V2_TYPE;                        \
     }                                                                   \
     if ((_tcb)->nb_list != NULL) {                                      \
         NET_BUFFER_LIST_INFO((_tcb)->nb_list,                           \

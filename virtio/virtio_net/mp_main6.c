@@ -121,82 +121,79 @@ MPCancelSends(NDIS_HANDLE MiniportAdapterContext, PVOID CancelId)
     PVNIF_ADAPTER adapter = (PVNIF_ADAPTER) MiniportAdapterContext;
     PQUEUE_ENTRY entry, prev_entry, next_entry;
     PNET_BUFFER_LIST nb_list;
-    PNET_BUFFER_LIST cancel_head_nb_list = NULL;
-    PNET_BUFFER_LIST cancel_tail_nb_list = NULL;
-    PVOID nb_list_id;
+    PNET_BUFFER_LIST cancel_head_nb_list;
+    PNET_BUFFER_LIST cancel_tail_nb_list;
+    PNET_BUFFER nb;
     UINT i;
 
     RPRINTK(DPRTL_ON, ("====> MPCancelSendNetBufferLists\n"));
 
     for (i = 0; i < adapter->num_paths; i++) {
+        /* Each path completes its own list, as VNIFFreeQueuedSendPackets. */
+        cancel_head_nb_list = NULL;
+        cancel_tail_nb_list = NULL;
         prev_entry = NULL;
 
         NdisAcquireSpinLock(&adapter->path[i].tx_path_lock);
 
         /*
-         * Walk through the send wait queue and complete sends
-         * with matching Id
+         * Walk through the send wait queue and remove the sends
+         * with matching Id, except the one being sent.
          */
-        do {
-            if (IsQueueEmpty(&adapter->path[i].send_wait_queue)) {
-                break;
+        entry = GetHeadQueue(&adapter->path[i].send_wait_queue);
+        while (entry != NULL) {
+            next_entry = entry->Next;
+            nb_list = VNIF_GET_NET_BUFFER_LIST_FROM_QUEUE_LINK(entry);
+
+            if (NDIS_GET_NET_BUFFER_LIST_CANCEL_ID(nb_list) != CancelId
+                    || nb_list == adapter->path[i].sending_nbl) {
+                prev_entry = entry;
+                entry = next_entry;
+                continue;
             }
 
-            entry = GetHeadQueue(&adapter->path[i].send_wait_queue);
-
-            while (entry != NULL) {
-                nb_list = VNIF_GET_NET_BUFFER_LIST_FROM_QUEUE_LINK(entry);
-
-                nb_list_id = NDIS_GET_NET_BUFFER_LIST_CANCEL_ID(nb_list);
-
-                if ((nb_list_id == CancelId) &&
-                        (nb_list != adapter->path[i].sending_nbl)) {
-                    /* This packet has the right CancelId */
-                    NET_BUFFER_LIST_STATUS(nb_list) =
-                        NDIS_STATUS_REQUEST_ABORTED;
-                    adapter->nWaitSend--;
-                    next_entry = entry->Next;
-
-                    if (prev_entry == NULL) {
-                        adapter->path[i].send_wait_queue.Head = next_entry;
-                        if (next_entry == NULL) {
-                            adapter->path[i].send_wait_queue.Tail = NULL;
-                        }
-                    } else {
-                        prev_entry->Next = next_entry;
-                        if (next_entry == NULL) {
-                            adapter->path[i].send_wait_queue.Tail = prev_entry;
-                        }
-                    }
-
-                    entry = entry->Next;
-
-                    /* Queue this NetBufferList for cancellation */
-                    if (cancel_head_nb_list == NULL) {
-                        cancel_head_nb_list = nb_list;
-                        cancel_tail_nb_list = nb_list;
-                    } else {
-                        NET_BUFFER_LIST_NEXT_NBL(cancel_tail_nb_list) = nb_list;
-                        cancel_tail_nb_list = nb_list;
-                    }
-                } else {
-                    /* This packet doesn't have the right CancelId */
-                    prev_entry = entry;
-                    entry = entry->Next;
-                }
+            if (prev_entry == NULL) {
+                adapter->path[i].send_wait_queue.Head = next_entry;
+            } else {
+                prev_entry->Next = next_entry;
             }
-        } while (FALSE);
+            if (next_entry == NULL) {
+                adapter->path[i].send_wait_queue.Tail = prev_entry;
+            }
+            adapter->nWaitSend--;
+            entry = next_entry;
+
+            NET_BUFFER_LIST_STATUS(nb_list) = NDIS_STATUS_SEND_ABORTED;
+
+            /*
+             * Drop the references of the NBs not sent yet. NBs already on
+             * the ring keep theirs: the TX completion then completes the NBL.
+             */
+            nb = VNIF_GET_NET_BUFFER_LIST_NEXT_SEND(nb_list);
+            for (; nb != NULL; nb = NET_BUFFER_NEXT_NB(nb)) {
+                VNIF_GET_NET_BUFFER_LIST_REF_COUNT(nb_list)--;
+            }
+            if (VNIF_GET_NET_BUFFER_LIST_REF_COUNT(nb_list) != 0) {
+                continue;
+            }
+
+            if (cancel_head_nb_list == NULL) {
+                cancel_head_nb_list = nb_list;
+            } else {
+                NET_BUFFER_LIST_NEXT_NBL(cancel_tail_nb_list) = nb_list;
+            }
+            NET_BUFFER_LIST_NEXT_NBL(nb_list) = NULL;
+            cancel_tail_nb_list = nb_list;
+        }
 
         NdisReleaseSpinLock(&adapter->path[i].tx_path_lock);
 
-        /* Get the packets from SendCancelQueue and complete them if any */
         if (cancel_head_nb_list != NULL) {
-            NET_BUFFER_LIST_NEXT_NBL(cancel_tail_nb_list) = NULL;
-
             NdisMSendNetBufferListsComplete(
                 adapter->AdapterHandle,
                 cancel_head_nb_list,
-                (ULONG)NDIS_STATUS_SEND_ABORTED);
+                KeGetCurrentIrql() == DISPATCH_LEVEL
+                    ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
         }
     }
 
