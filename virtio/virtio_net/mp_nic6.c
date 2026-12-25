@@ -105,9 +105,43 @@ should_checksum_tx(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nb_list,
             PRINTK(("Unknow packet type, mark checksum as failure\n"));
             return NDIS_STATUS_FAILURE;
         }
-        *flags |= NETTXF_data_validated | NETTXF_csum_blank;
+        /* IPv4 header checksum: done in software (vnif_tx_ip_chksum). */
+        if (info->Transmit.TcpChecksum || info->Transmit.UdpChecksum) {
+            *flags |= NETTXF_data_validated | NETTXF_csum_blank;
+        }
     }
     return NDIS_STATUS_SUCCESS;
+}
+
+/*
+ * Neither virtio nor the Xen backend offload the IPv4 header checksum:
+ * fill it in the copied frame when the stack asked for it.
+ */
+static __inline BOOLEAN
+vnif_wants_ip_chksum(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nb_list)
+{
+    PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO info;
+
+    if (!(adapter->cur_tx_tasks & VNIF_CHKSUM_IPV4_IP)) {
+        return FALSE;
+    }
+    info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
+        &(NET_BUFFER_LIST_INFO(nb_list, TcpIpChecksumNetBufferListInfo)));
+    return info->Transmit.IsIPv4 && info->Transmit.IpHeaderChecksum;
+}
+
+static __inline void
+vnif_tx_ip_chksum(PVNIF_ADAPTER adapter, TCB *tcb)
+{
+    uint8_t *ip_hdr;
+
+    ip_hdr = tcb->data
+        + adapter->buffer_offset
+        + tcb->priority_vlan_adjust
+        + ETH_HEADER_SIZE;
+    if (IP_INPLACE_HEADER_VERSION(ip_hdr) == IPV4) {
+        calculate_ip_checksum(ip_hdr);
+    }
 }
 
 static __inline uint16_t
@@ -861,6 +895,7 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
     UINT            needed_tcbs;
     UINT            nb_len;
     uint16_t        flags;
+    BOOLEAN         ip_chksum;
 
     DPRINTK(DPRTL_TX,
             ("---> %s: path_id %d %p irql %d cpu %d.\n",
@@ -883,6 +918,7 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
     if (adapter->cur_tx_tasks) {
         send_status = should_checksum_tx(adapter, nb_list, &flags);
     }
+    ip_chksum = vnif_wants_ip_chksum(adapter, nb_list);
 
     tcb = NULL;
     for (;
@@ -957,7 +993,15 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
                                  - P8021_BYTE_LEN  /* potential vlan space */
                                  - adapter->buffer_offset))) {
             len = VNIFCopyNetBuffer(adapter, tcb, nb_to_send);
+            if (len && ip_chksum) {
+                vnif_tx_ip_chksum(adapter, tcb);
+            }
         } else {
+            /*
+             * shortcut: a frame sent from the protocol's own pages only gets
+             * its IPv4 header checksum when it is LSO (vnif_gos_hdr_update),
+             * extend if a non-LSO jumbo frame asks for it.
+             */
             len = vnif_build_sg(adapter, path_id, tcb, sg_cnt);
 
             if (adapter->cur_tx_tasks & (VNIF_CHKSUM_IPV4_TCP
@@ -1628,16 +1672,17 @@ vnif_rx_checksum(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nbl,
 
     data_buf = rcb->page + adapter->buffer_offset;
 
-    if (rcb->pkt_info.protocol != VNIF_PACKET_TYPE_TCP
-            && rcb->pkt_info.protocol != VNIF_PACKET_TYPE_UDP) {
-        return;
-    }
-
+    /* The NBL is recycled: never leave a previous packet's result. */
     info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
             &(NET_BUFFER_LIST_INFO(
             nbl,
             TcpIpChecksumNetBufferListInfo)));
     info->Value = 0;
+
+    if (rcb->pkt_info.protocol != VNIF_PACKET_TYPE_TCP
+            && rcb->pkt_info.protocol != VNIF_PACKET_TYPE_UDP) {
+        return;
+    }
 
     if (rcb->pkt_info.ip_ver == IPV4) {
         if ((data_buf[VNIF_IP_FLAGS_BYTE] & VNIF_IP_FLAGS_MF_BIT)
