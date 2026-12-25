@@ -95,7 +95,9 @@ static NDIS_STRING reg_rss_tcp_ipv6_ext_hdrs_name =
 static NDIS_STRING reg_8021pq = NDIS_STRING_CONST("*PriorityVLANTag");
 #endif
 #if NDIS_SUPPORT_NDIS685
-static NDIS_STRING reg_ndis_poll = NDIS_STRING_CONST("*NdisPoll");
+static NDIS_STRING reg_ndis_poll = NDIS_STRING_CONST("NdisPoll");
+/* Name used up to 2.5.6, kept so an existing setting survives the update. */
+static NDIS_STRING reg_ndis_poll_old = NDIS_STRING_CONST("*NdisPoll");
 #endif
 
 static NDIS_STRING reg_split_evtchn = NDIS_STRING_CONST("SplitEvtchn");
@@ -1282,6 +1284,14 @@ VNIFReadRegParameters(PVNIF_ADAPTER adapter)
         config_handle,
         &reg_ndis_poll,
         NdisParameterInteger);
+    if (status != NDIS_STATUS_SUCCESS) {
+        NdisReadConfiguration(
+            &status,
+            &returned_value,
+            config_handle,
+            &reg_ndis_poll_old,
+            NdisParameterInteger);
+    }
     if (status == NDIS_STATUS_SUCCESS) {
         if (returned_value->ParameterData.IntegerData == 0) {
             adapter->b_use_ndis_poll = FALSE;

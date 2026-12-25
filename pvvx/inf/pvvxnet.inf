@@ -56,10 +56,15 @@ pvvxnet.sys = 1,,
 [pvvxnet.Ndi]
 Characteristics = 0x81 ; NCF_HAS_UI 0x80, NCF_VIRTUAL 1
 AddReg = pvvxnet.Reg, pvvxnet_params.reg
+DelReg = pvvxnet.DelReg
 CopyFiles = pvvxnet.CopyFiles
 *IfType = 6
 *MediaType = 0
 *PhysicalMediaType = 0
+
+[pvvxnet.DelReg]
+; Keyword renamed to NdisPoll (a private keyword must not start with *)
+HKR, Ndi\params\*NdisPoll
 
 [pvvxnet.Ndi.Services]
 AddService = pvvxnet, 2, pvvxnet.Service, pvvxnet.EventLog
@@ -262,12 +267,12 @@ HKR, Ndi\Params\*PriorityVLANTag\enum,  "2",        0,     %VLan_Enabled%
 HKR, Ndi\Params\*PriorityVLANTag\enum,  "3",        0,     %Priority_Vlan%
 
 
-HKR, Ndi\params\*NdisPoll,         ParamDesc, 0, "Ndis Poll Mode"
-HKR, Ndi\params\*NdisPoll,         Type,      0, "enum"
-HKR, Ndi\params\*NdisPoll,         Default,   0, "1"
-HKR, Ndi\params\*NdisPoll,         Optional,  0, "0"
-HKR, Ndi\params\*NdisPoll\enum,    "0",       0, "Disabled"
-HKR, Ndi\params\*NdisPoll\enum,    "1",       0, "Enabled"
+HKR, Ndi\params\NdisPoll,         ParamDesc, 0, "Ndis Poll Mode"
+HKR, Ndi\params\NdisPoll,         Type,      0, "enum"
+HKR, Ndi\params\NdisPoll,         Default,   0, "1"
+HKR, Ndi\params\NdisPoll,         Optional,  0, "0"
+HKR, Ndi\params\NdisPoll\enum,    "0",       0, "Disabled"
+HKR, Ndi\params\NdisPoll\enum,    "1",       0, "Enabled"
 
 [pvvxnet.Ndi.hw]
 AddReg = pvvxnet.Ndi.EnableMSI
