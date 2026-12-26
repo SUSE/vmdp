@@ -731,6 +731,7 @@ typedef struct _rcv_to_process_q {
     vnif_poll_context_t rcvq_poll_context;
 #endif
     BOOLEAN             rcv_q_should_request_work;
+    BOOLEAN             indicating; /* one indicator per queue keeps order */
 #ifdef RSS_DEBUG
     LONG                seq;
 #endif

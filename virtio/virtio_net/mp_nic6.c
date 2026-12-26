@@ -2191,6 +2191,7 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
     int more_to_do;
     UINT nbls_to_indicate;
     BOOLEAN needs_rcv_q_work;
+    BOOLEAN rcv_q_busy;
 #ifdef RSS_DEBUG
     LONG seq = 0;
 #endif
@@ -2241,6 +2242,12 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
 
     NdisAcquireSpinLock(&rcv_q->rcv_to_process_lock);
 
+    /*
+     * CPUs without an RSS queue share the default queue: only the context
+     * already indicating for it may take nbls, or two batches race up.
+     */
+    rcv_q_busy = rcv_q->indicating;
+
     VNIF_INC_REF(adapter);
     if (path_id < adapter->num_paths) {
         VNIFReceivePacketsStats(adapter, path_id, nbls_to_indicate);
@@ -2260,19 +2267,25 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
                               &needs_rcv_q_work);
         } /* Pull packets off the ring. */
 
-        nb_list = vnif_mv_rcbs_to_nbl(adapter,
-                                      path_id,
-                                      rcv_qidx,
-                                      nbls_to_indicate,
-                                      &nb_list,
-                                      &tail_nb_list,
-                                      &nb_list_cnt);
+        if (!rcv_q_busy) {
+            nb_list = vnif_mv_rcbs_to_nbl(adapter,
+                                          path_id,
+                                          rcv_qidx,
+                                          nbls_to_indicate,
+                                          &nb_list,
+                                          &tail_nb_list,
+                                          &nb_list_cnt);
+        }
 
         if (path_id < adapter->num_paths) {
             VNIF_RING_FINAL_CHECK_FOR_RESPONSES(adapter->path[path_id].rx,
                                                 &more_to_do);
         }
     } while (more_to_do && nb_list_cnt < nbls_to_indicate);
+
+    if (nb_list_cnt) {
+        rcv_q->indicating = TRUE;
+    }
 
     rcv_flags = NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL |
         NDIS_RECEIVE_FLAGS_PERFECT_FILTERED;
@@ -2284,7 +2297,8 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
         rcv_flags |= NDIS_RECEIVE_FLAGS_RESOURCES;
     }
 
-    if (!IsListEmpty(&rcv_q->rcv_to_process)) {
+    /* A busy queue is rescheduled by its indicator once it is done. */
+    if (!rcv_q_busy && !IsListEmpty(&rcv_q->rcv_to_process)) {
         DPRINTK(DPRTL_DPC,
             ("%s: RecvToProcess not empty, schedule dpc, nbls %d ind %d\n",
             __func__,
@@ -2327,6 +2341,13 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
                                    nb_list,
                                    NDIS_RETURN_FLAGS_DISPATCH_LEVEL);
         }
+        NdisAcquireSpinLock(&rcv_q->rcv_to_process_lock);
+        rcv_q->indicating = FALSE;
+        if (!IsListEmpty(&rcv_q->rcv_to_process)) {
+            rcv_q->rcv_q_should_request_work = TRUE;
+            vnif_request_rcv_q_work(adapter, max_nbls_to_indicate, TRUE);
+        }
+        NdisReleaseSpinLock(&rcv_q->rcv_to_process_lock);
     }
 
     VNIF_DEC_REF(adapter);
