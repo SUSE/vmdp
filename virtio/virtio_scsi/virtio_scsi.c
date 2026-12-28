@@ -41,32 +41,57 @@ virtio_scsi_complete_request(virtio_sp_dev_ext_t *dev_ext,
 
     if (cdb->CDB6GENERIC.OperationCode == SCSIOP_INQUIRY) {
 
-        SP_SET_QUEUE_DEPTH(dev_ext, srb);
+        if (dev_ext->queue_depth) {
+            /* Per LUN depth covers all request queues, not just one. */
+            SP_SET_QUEUE_DEPTH_VAL(dev_ext, srb,
+                                   dev_ext->queue_depth * dev_ext->num_queues);
+        }
 
         if (srb->Cdb[1] & 1) {
             /* The EVPD bit is set.  Check which page to return. */
             switch (srb->Cdb[2]) {
             case VPD_SUPPORTED_PAGES: {
                 PVPD_SUPPORTED_PAGES_PAGE rbuf;
+                ULONG hdr;
+                ULONG size;
+                ULONG n;
 
+                /* Only parse what the device returned, within the buffer. */
+                hdr = FIELD_OFFSET(VPD_SUPPORTED_PAGES_PAGE,
+                                   SupportedPageList);
+                if ((SRB_STATUS(srb->SrbStatus) != SRB_STATUS_SUCCESS
+                        && SRB_STATUS(srb->SrbStatus)
+                            != SRB_STATUS_DATA_OVERRUN)
+                        || srb->DataBuffer == NULL
+                        || srb->DataTransferLength < hdr) {
+                    break;
+                }
                 rbuf = (PVPD_SUPPORTED_PAGES_PAGE)
                     srb->DataBuffer;
+                n = min(rbuf->PageLength, srb->DataTransferLength - hdr);
 
                 RPRINTK(DPRTL_ON, ("%s: Supported Pages: ",
                                    VIRTIO_SP_DRIVER_NAME));
                 dev_ext->inquiry_supported = FALSE;
-                for (i = 0; i < rbuf->PageLength; i++) {
+                for (i = 0; i < (int)n; i++) {
                     RPRINTK(DPRTL_ON, ("%x ", rbuf->SupportedPageList[i]));
                     if (rbuf->SupportedPageList[i] == VPD_SERIAL_NUMBER) {
                         dev_ext->inquiry_supported = TRUE;
                     }
                 }
                 RPRINTK(DPRTL_ON, ("\n"));
-                if (!dev_ext->inquiry_supported) {
+                size = ((vscsi_srb_ext_t *)srb->SrbExtension)->Xfer;
+                if (size == 0) {
+                    size = srb->DataTransferLength;
+                }
+                if (!dev_ext->inquiry_supported && n == rbuf->PageLength
+                        && n < 0xff && hdr + n < size) {
                     RPRINTK(DPRTL_ON, ("%s: Adding VPD_SERIAL_NUMBER support\n",
                             VIRTIO_SP_DRIVER_NAME));
                     rbuf->PageLength++;
-                    rbuf->SupportedPageList[i] = VPD_SERIAL_NUMBER;
+                    rbuf->SupportedPageList[n] = VPD_SERIAL_NUMBER;
+                    srb->DataTransferLength = max(srb->DataTransferLength,
+                                                  hdr + n + 1);
                 }
                 break;
             }
@@ -483,7 +508,9 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
     LIST_ENTRY srb_complete_list;
     KLOCK_QUEUE_HANDLE lh;
     unsigned int len;
+    ULONG xfer;
     int cnt;
+    BOOLEAN keep_len;
     BOOLEAN int_serviced = TRUE;
 
     VBIF_SET_FLAG(dev_ext->sp_locks, (BLK_ISR_L));
@@ -511,11 +538,14 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
             DPRINTK(DPRTL_INT, ("  func %x cmd %x\n",
                                 srb->Function, srb->Cdb[0]));
 
+            keep_len = FALSE;
             switch (resp->response) {
             case VIRTIO_SCSI_S_OK:
                 srb->ScsiStatus = resp->status;
                 srb->SrbStatus = (resp->status == SCSISTAT_GOOD) ?
                     SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
+                keep_len = resp->status == SCSISTAT_BUSY
+                    || resp->status == SCSISTAT_QUEUE_FULL;
                 break;
             case VIRTIO_SCSI_S_UNDERRUN:
                 dev_ext->underruns++;
@@ -541,9 +571,10 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
             case VIRTIO_SCSI_S_BUSY:
                 PRINTK(("%s: VIRTIO_SCSI_S_BUSY\n", VIRTIO_SP_DRIVER_NAME));
                 srb->SrbStatus = SRB_STATUS_BUSY;
+                keep_len = TRUE;
                 break;
             case VIRTIO_SCSI_S_TRANSPORT_FAILURE:
-                PRINTK(("%s: VIRTIO_SCSI_S_TRANSPORT_FAILURE\n"
+                PRINTK(("%s: VIRTIO_SCSI_S_TRANSPORT_FAILURE\n",
                          VIRTIO_SP_DRIVER_NAME));
                 srb->SrbStatus = SRB_STATUS_ERROR;
                 break;
@@ -577,8 +608,20 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                          srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
                      }
                 }
-                /* No data transferred on error. */
-                srb->DataTransferLength = 0;
+                if (srb->SrbStatus == SRB_STATUS_DATA_OVERRUN) {
+                    /* Residual counted from the buffers given to the device. */
+                    xfer = srb_ext->Xfer ?
+                        min(srb->DataTransferLength, srb_ext->Xfer) :
+                        srb->DataTransferLength;
+                    srb->DataTransferLength = xfer > resp->resid ?
+                        xfer - resp->resid : 0;
+                } else if (!keep_len) {
+                    /*
+                     * No data transferred on error.  StorPort retries a busy
+                     * request without restoring its length: keep it.
+                     */
+                    srb->DataTransferLength = 0;
+                }
             } else if (srb_ext->Xfer
                        && srb->DataTransferLength > srb_ext->Xfer) {
                 srb->DataTransferLength = srb_ext->Xfer;
@@ -629,7 +672,11 @@ virtio_sp_complete_cmd(virtio_sp_dev_ext_t *dev_ext,
                                            &len)) != NULL) {
             evt = &event_node->event;
             RPRINTK(DPRTL_ON, ("VioScsiInterruptevent event %x\n", evt->event));
-            switch (evt->event) {
+            /* Events were dropped (no buffer posted): rescan the bus. */
+            if (evt->event & VIRTIO_SCSI_T_EVENTS_MISSED) {
+                SP_NOTIFICATION(BusChangeDetected, dev_ext, 0);
+            }
+            switch (evt->event & ~VIRTIO_SCSI_T_EVENTS_MISSED) {
             case VIRTIO_SCSI_T_NO_EVENT:
                break;
             case VIRTIO_SCSI_T_TRANSPORT_RESET:

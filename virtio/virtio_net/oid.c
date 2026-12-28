@@ -840,7 +840,9 @@ MPSetInformation(
     case OID_OFFLOAD_ENCAPSULATION:
         RPRINTK(DPRTL_CONFIG,
                 ("OID_OFFLOAD_ENCAPSULATION %s.\n", adapter->node_name));
-        if (InformationBufferLength < sizeof(NDIS_OFFLOAD_ENCAPSULATION)) {
+        if (InformationBuffer == NULL
+                || InformationBufferLength
+                    < sizeof(NDIS_OFFLOAD_ENCAPSULATION)) {
             *BytesNeeded = sizeof(NDIS_OFFLOAD_ENCAPSULATION);
             status = NDIS_STATUS_INVALID_LENGTH;
             PRINTK(("OID_OFFLOAD_ENCAPSULATION: %s, too small %x.\n",
@@ -848,16 +850,19 @@ MPSetInformation(
             break;
         }
         encapsulation = (PNDIS_OFFLOAD_ENCAPSULATION) InformationBuffer;
+        /* Any bad field rejects the set; the type only matters when on. */
         if (encapsulation->Header.Type
                     != NDIS_OBJECT_TYPE_OFFLOAD_ENCAPSULATION
-                && encapsulation->Header.Revision
-                    != NDIS_OFFLOAD_ENCAPSULATION_REVISION_1
-                && encapsulation->Header.Size
-                    != NDIS_SIZEOF_OFFLOAD_ENCAPSULATION_REVISION_1
-                && encapsulation->IPv4.EncapsulationType
-                    != NDIS_ENCAPSULATION_IEEE_802_3
-                && encapsulation->IPv6.EncapsulationType
-                    != NDIS_ENCAPSULATION_IEEE_802_3) {
+                || encapsulation->Header.Revision
+                    < NDIS_OFFLOAD_ENCAPSULATION_REVISION_1
+                || encapsulation->Header.Size
+                    < NDIS_SIZEOF_OFFLOAD_ENCAPSULATION_REVISION_1
+                || (encapsulation->IPv4.Enabled == NDIS_OFFLOAD_SET_ON
+                    && encapsulation->IPv4.EncapsulationType
+                        != NDIS_ENCAPSULATION_IEEE_802_3)
+                || (encapsulation->IPv6.Enabled == NDIS_OFFLOAD_SET_ON
+                    && encapsulation->IPv6.EncapsulationType
+                        != NDIS_ENCAPSULATION_IEEE_802_3)) {
             status = NDIS_STATUS_INVALID_DATA;
             PRINTK(("OID_OFFLOAD_ENCAPSULATION: %s, bad data.\n",
                     adapter->node_name));

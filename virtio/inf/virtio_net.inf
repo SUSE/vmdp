@@ -54,10 +54,15 @@ virtio_net.sys = 1,,
 [virtio_net.Ndi]
 Characteristics = 0x81 ; NCF_HAS_UI 0x80, NCF_VIRTUAL 1
 AddReg = virtio_net.Reg, virtio_net_params.reg
+DelReg = virtio_net.DelReg
 CopyFiles = virtio_net.CopyFiles
 *IfType = 6
 *MediaType = 0
 *PhysicalMediaType = 0
+
+[virtio_net.DelReg]
+; Keyword renamed to NdisPoll (a private keyword must not start with *)
+HKR, Ndi\params\*NdisPoll
 
 [virtio_net.Ndi.Services]
 AddService = virtio_net, 2, virtio_net.Service, virtio_net.EventLog
@@ -254,12 +259,12 @@ HKR, Ndi\Params\*PriorityVLANTag\enum,  "2",        0,     %VLan_Enabled%
 HKR, Ndi\Params\*PriorityVLANTag\enum,  "3",        0,     %Priority_Vlan%
 
 
-HKR, Ndi\params\*NdisPoll,         ParamDesc, 0, "Ndis Poll Mode"
-HKR, Ndi\params\*NdisPoll,         Type,      0, "enum"
-HKR, Ndi\params\*NdisPoll,         Default,   0, "1"
-HKR, Ndi\params\*NdisPoll,         Optional,  0, "0"
-HKR, Ndi\params\*NdisPoll\enum,    "0",       0, "Disabled"
-HKR, Ndi\params\*NdisPoll\enum,    "1",       0, "Enabled"
+HKR, Ndi\params\NdisPoll,         ParamDesc, 0, "Ndis Poll Mode"
+HKR, Ndi\params\NdisPoll,         Type,      0, "enum"
+HKR, Ndi\params\NdisPoll,         Default,   0, "1"
+HKR, Ndi\params\NdisPoll,         Optional,  0, "0"
+HKR, Ndi\params\NdisPoll\enum,    "0",       0, "Disabled"
+HKR, Ndi\params\NdisPoll\enum,    "1",       0, "Enabled"
 
 [virtio_net.Ndi.hw]
 AddReg = virtio_net.Ndi.EnableMSI

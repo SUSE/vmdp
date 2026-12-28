@@ -1178,19 +1178,14 @@ virtio_sp_init_num_queues(virtio_sp_dev_ext_t *dev_ext, ULONG *max_queues)
             num_cpus = KeQueryActiveProcessorCount(NULL);
             max_cpus = KeQueryMaximumProcessorCount();
 #endif
-            if (dev_ext->num_queues < num_cpus) {
-                PRINTK(("%s %s: < num_cpus num_queues %d\n",
-                        VIRTIO_SP_DRIVER_NAME, __func__, dev_ext->num_queues));
-                dev_ext->num_queues = 1;
-            } else {
 #if (NTDDI_VERSION > NTDDI_WIN7)
+            /* At most one queue per CPU; fewer queues are shared by CPUs. */
+            if (dev_ext->num_queues > num_cpus) {
                 dev_ext->num_queues = (USHORT)num_cpus;
-#else
-                dev_ext->num_queues = 1;
-                PRINTK(("%s %s: < else num_cpus num_queues %d\n",
-                        VIRTIO_SP_DRIVER_NAME, __func__, dev_ext->num_queues));
-#endif
             }
+#else
+            dev_ext->num_queues = 1;
+#endif
             *max_queues = min(max_cpus, dev_ext->num_queues);
         }
     } else {
@@ -1216,8 +1211,7 @@ virtio_sp_init_num_queues(virtio_sp_dev_ext_t *dev_ext, ULONG *max_queues)
             VIRTIO_SP_DRIVER_NAME, __func__, dev_ext->num_queues));
 }
 
-#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
-    && (NTDDI_VERSION >= NTDDI_WIN8)
+#if defined IS_STORPORT && (NTDDI_VERSION >= NTDDI_WIN8)
 /*
  * Tell StorPort how many requests the device can take: the per queue depth
  * (same rule as virtio_sp_initialize) times the number of request queues.
@@ -1274,8 +1268,7 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
     ULONG num_queues;
     ULONG i;
     uint16_t num;
-#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
-    && (NTDDI_VERSION >= NTDDI_WIN8)
+#if defined IS_STORPORT && (NTDDI_VERSION >= NTDDI_WIN8)
     uint16_t req_q_num = 0;
 #endif
 
@@ -1307,8 +1300,7 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                     VIRTIO_SP_DRIVER_NAME, __func__));
             return SP_RETURN_ERROR;
         }
-#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
-    && (NTDDI_VERSION >= NTDDI_WIN8)
+#if defined IS_STORPORT && (NTDDI_VERSION >= NTDDI_WIN8)
         if (i == VIRTIO_SCSI_QUEUE_REQUEST) {
             req_q_num = num;
         }
@@ -1320,8 +1312,7 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                            num, rsize, total_vring_size, qsize, total_vq_size));
     }
 
-#if defined VIRTIO_BLK_DRIVER && defined IS_STORPORT \
-    && (NTDDI_VERSION >= NTDDI_WIN8)
+#if defined IS_STORPORT && (NTDDI_VERSION >= NTDDI_WIN8)
     virtio_sp_set_io_capacity(dev_ext, config_info, req_q_num, num_queues);
 #endif
 
@@ -1360,8 +1351,8 @@ virtio_sp_get_uncached_size_offsets(virtio_sp_dev_ext_t *dev_ext,
                  + sizeof(void *) * max_queues
                  + sizeof(virtio_queue_t *) * max_queues
                  + sizeof(KSPIN_LOCK) * max_queues
-                 + total_srb_ext_size
-                 + total_event_node_size
+                 + total_dpc_size
+                 + total_pmsg_size
              ));
     if (ring_va == (ULONG_PTR)NULL) {
         PRINTK(("%s %s: failed to get get_uncached_extension\n",

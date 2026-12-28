@@ -250,8 +250,8 @@ vnif_rss_setup_q_map(PVNIF_ADAPTER adapter,
     ULONG cpu_idx;
     ULONG rss_tbl_sz;
     ULONG active_proc_cnt;
-    USHORT rss_idx;
-    USHORT path_idx;
+    ULONG rss_idx;
+    UINT path_idx;
     USHORT *cpu_index_tbl;
 
     rss_idx = 0;
@@ -294,7 +294,7 @@ vnif_rss_setup_q_map(PVNIF_ADAPTER adapter,
         } else {
             RPRINTK(DPRTL_INIT, ("  cpu_index_tbl[cpu_idx %d] = path_idx %d\n",
                 cpu_idx, path_idx));
-            cpu_index_tbl[cpu_idx] = path_idx;
+            cpu_index_tbl[cpu_idx] = (USHORT)path_idx;
         }
     }
 

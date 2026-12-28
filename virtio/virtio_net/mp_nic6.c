@@ -105,9 +105,44 @@ should_checksum_tx(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nb_list,
             PRINTK(("Unknow packet type, mark checksum as failure\n"));
             return NDIS_STATUS_FAILURE;
         }
-        *flags |= NETTXF_data_validated | NETTXF_csum_blank;
+        /* IPv4 header checksum: done in software (vnif_tx_ip_chksum). */
+        if (info->Transmit.TcpChecksum || info->Transmit.UdpChecksum) {
+            *flags |= NETTXF_data_validated | NETTXF_csum_blank;
+        }
     }
     return NDIS_STATUS_SUCCESS;
+}
+
+/*
+ * Neither virtio nor the Xen backend offload the IPv4 header checksum:
+ * fill it in the copied frame whenever the NBL asks for it, even when the
+ * offload is not enabled (NDISTest 6.5 SingleEtherType on Server 2025 sends
+ * such frames and drops them on receive if the field is left at zero).
+ */
+static __inline BOOLEAN
+vnif_wants_ip_chksum(PNET_BUFFER_LIST nb_list)
+{
+    PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO info;
+
+    info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
+        &(NET_BUFFER_LIST_INFO(nb_list, TcpIpChecksumNetBufferListInfo)));
+    /* Trust the frame, not IsIPv4: vnif_tx_ip_chksum checks the version. */
+    return info->Transmit.IpHeaderChecksum != 0;
+}
+
+static __inline void
+vnif_tx_ip_chksum(PVNIF_ADAPTER adapter, TCB *tcb)
+{
+    uint8_t *ip_hdr;
+
+    ip_hdr = tcb->data
+        + adapter->buffer_offset
+        + tcb->priority_vlan_adjust
+        + ETH_HEADER_SIZE;
+    if (*(uint16_t *)(ip_hdr - sizeof(uint16_t)) == ETHER_TYPE_IPV4
+            && IP_INPLACE_HEADER_VERSION(ip_hdr) == IPV4) {
+        calculate_ip_checksum(ip_hdr);
+    }
 }
 
 static __inline uint16_t
@@ -861,6 +896,7 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
     UINT            needed_tcbs;
     UINT            nb_len;
     uint16_t        flags;
+    BOOLEAN         ip_chksum;
 
     DPRINTK(DPRTL_TX,
             ("---> %s: path_id %d %p irql %d cpu %d.\n",
@@ -883,6 +919,7 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
     if (adapter->cur_tx_tasks) {
         send_status = should_checksum_tx(adapter, nb_list, &flags);
     }
+    ip_chksum = vnif_wants_ip_chksum(nb_list);
 
     tcb = NULL;
     for (;
@@ -957,7 +994,15 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
                                  - P8021_BYTE_LEN  /* potential vlan space */
                                  - adapter->buffer_offset))) {
             len = VNIFCopyNetBuffer(adapter, tcb, nb_to_send);
+            if (len && ip_chksum) {
+                vnif_tx_ip_chksum(adapter, tcb);
+            }
         } else {
+            /*
+             * shortcut: a frame sent from the protocol's own pages only gets
+             * its IPv4 header checksum when it is LSO (vnif_gos_hdr_update),
+             * extend if a non-LSO jumbo frame asks for it.
+             */
             len = vnif_build_sg(adapter, path_id, tcb, sg_cnt);
 
             if (adapter->cur_tx_tasks & (VNIF_CHKSUM_IPV4_TCP
@@ -1090,10 +1135,11 @@ VNIFSendNetBufferList(PVNIF_ADAPTER adapter,
                                    dispatch_level);
             NET_BUFFER_LIST_NEXT_NBL(nb_list) = NULL;
             PRINTK(("VNIFSendNetBufferList: failed, now completing.\n"));
+            /* The lock release above returned to the caller's IRQL. */
             NdisMSendNetBufferListsComplete(
                 adapter->AdapterHandle,
                 nb_list,
-                NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL);
+                dispatch_level ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
             VNIF_ACQUIRE_SPIN_LOCK(&adapter->path[path_id].tx_path_lock,
                                    dispatch_level);
         } else {
@@ -1627,16 +1673,17 @@ vnif_rx_checksum(PVNIF_ADAPTER adapter, PNET_BUFFER_LIST nbl,
 
     data_buf = rcb->page + adapter->buffer_offset;
 
-    if (rcb->pkt_info.protocol != VNIF_PACKET_TYPE_TCP
-            && rcb->pkt_info.protocol != VNIF_PACKET_TYPE_UDP) {
-        return;
-    }
-
+    /* The NBL is recycled: never leave a previous packet's result. */
     info = (PNDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO) (
             &(NET_BUFFER_LIST_INFO(
             nbl,
             TcpIpChecksumNetBufferListInfo)));
     info->Value = 0;
+
+    if (rcb->pkt_info.protocol != VNIF_PACKET_TYPE_TCP
+            && rcb->pkt_info.protocol != VNIF_PACKET_TYPE_UDP) {
+        return;
+    }
 
     if (rcb->pkt_info.ip_ver == IPV4) {
         if ((data_buf[VNIF_IP_FLAGS_BYTE] & VNIF_IP_FLAGS_MF_BIT)
@@ -2144,6 +2191,7 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
     int more_to_do;
     UINT nbls_to_indicate;
     BOOLEAN needs_rcv_q_work;
+    BOOLEAN rcv_q_busy;
 #ifdef RSS_DEBUG
     LONG seq = 0;
 #endif
@@ -2194,6 +2242,12 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
 
     NdisAcquireSpinLock(&rcv_q->rcv_to_process_lock);
 
+    /*
+     * CPUs without an RSS queue share the default queue: only the context
+     * already indicating for it may take nbls, or two batches race up.
+     */
+    rcv_q_busy = rcv_q->indicating;
+
     VNIF_INC_REF(adapter);
     if (path_id < adapter->num_paths) {
         VNIFReceivePacketsStats(adapter, path_id, nbls_to_indicate);
@@ -2213,19 +2267,25 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
                               &needs_rcv_q_work);
         } /* Pull packets off the ring. */
 
-        nb_list = vnif_mv_rcbs_to_nbl(adapter,
-                                      path_id,
-                                      rcv_qidx,
-                                      nbls_to_indicate,
-                                      &nb_list,
-                                      &tail_nb_list,
-                                      &nb_list_cnt);
+        if (!rcv_q_busy) {
+            nb_list = vnif_mv_rcbs_to_nbl(adapter,
+                                          path_id,
+                                          rcv_qidx,
+                                          nbls_to_indicate,
+                                          &nb_list,
+                                          &tail_nb_list,
+                                          &nb_list_cnt);
+        }
 
         if (path_id < adapter->num_paths) {
             VNIF_RING_FINAL_CHECK_FOR_RESPONSES(adapter->path[path_id].rx,
                                                 &more_to_do);
         }
     } while (more_to_do && nb_list_cnt < nbls_to_indicate);
+
+    if (nb_list_cnt) {
+        rcv_q->indicating = TRUE;
+    }
 
     rcv_flags = NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL |
         NDIS_RECEIVE_FLAGS_PERFECT_FILTERED;
@@ -2237,7 +2297,8 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
         rcv_flags |= NDIS_RECEIVE_FLAGS_RESOURCES;
     }
 
-    if (!IsListEmpty(&rcv_q->rcv_to_process)) {
+    /* A busy queue is rescheduled by its indicator once it is done. */
+    if (!rcv_q_busy && !IsListEmpty(&rcv_q->rcv_to_process)) {
         DPRINTK(DPRTL_DPC,
             ("%s: RecvToProcess not empty, schedule dpc, nbls %d ind %d\n",
             __func__,
@@ -2280,6 +2341,13 @@ VNIFReceivePackets(PVNIF_ADAPTER adapter,
                                    nb_list,
                                    NDIS_RETURN_FLAGS_DISPATCH_LEVEL);
         }
+        NdisAcquireSpinLock(&rcv_q->rcv_to_process_lock);
+        rcv_q->indicating = FALSE;
+        if (!IsListEmpty(&rcv_q->rcv_to_process)) {
+            rcv_q->rcv_q_should_request_work = TRUE;
+            vnif_request_rcv_q_work(adapter, max_nbls_to_indicate, TRUE);
+        }
+        NdisReleaseSpinLock(&rcv_q->rcv_to_process_lock);
     }
 
     VNIF_DEC_REF(adapter);
@@ -2507,6 +2575,8 @@ vnif_complete_lost_sends(VNIF_ADAPTER *adapter)
                 NET_BUFFER_LIST_NEXT_NBL(nb_list) = NULL;
                 last_nb_list = nb_list;
             }
+            /* next_free may be stale from an earlier drain: free only this one. */
+            tcb->next_free = NULL;
             vnif_free_send_tcbs(adapter, tcb, p);
         }
         NdisReleaseSpinLock(&adapter->path[p].tx_path_lock);
@@ -2516,7 +2586,8 @@ vnif_complete_lost_sends(VNIF_ADAPTER *adapter)
         NdisMSendNetBufferListsComplete(
             adapter->AdapterHandle,
             complete_nb_lists,
-            (ULONG)NDIS_STATUS_SEND_ABORTED);
+            KeGetCurrentIrql() == DISPATCH_LEVEL
+                ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
     }
 }
 

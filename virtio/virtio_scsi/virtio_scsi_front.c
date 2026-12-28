@@ -99,7 +99,18 @@ virtio_sp_get_device_config(virtio_sp_dev_ext_t *dev_ext)
     RPRINTK(DPRTL_INIT, ("\tmax_lun: %d\n",
                          dev_ext->scsi_config.max_lun));
 
+    /* Stay within the segments and sectors the device takes per command. */
     dev_ext->num_phys_breaks = MAX_PHYS_SEGMENTS;
+    if (dev_ext->scsi_config.seg_max > 0
+            && dev_ext->scsi_config.seg_max < dev_ext->num_phys_breaks) {
+        dev_ext->num_phys_breaks = dev_ext->scsi_config.seg_max;
+    }
+    if (dev_ext->scsi_config.max_sectors > 0
+            && dev_ext->scsi_config.max_sectors / (PAGE_SIZE / 512) + 1
+                < dev_ext->num_phys_breaks) {
+        dev_ext->num_phys_breaks =
+            dev_ext->scsi_config.max_sectors / (PAGE_SIZE / 512) + 1;
+    }
 }
 
 void
@@ -172,8 +183,8 @@ virtio_sp_initialize(virtio_sp_dev_ext_t *dev_ext)
         }
     }
 
-    qdepth = dev_ext->indirect ? dev_ext->vq[0]->num :
-                dev_ext->vq[0]->num / VIRTIO_SP_MAX_SGL_ELEMENTS;
+    qdepth = dev_ext->indirect ? dev_ext->vq[VIRTIO_SCSI_QUEUE_REQUEST]->num :
+        dev_ext->vq[VIRTIO_SCSI_QUEUE_REQUEST]->num / VIRTIO_SP_MAX_SGL_ELEMENTS;
     if (dev_ext->queue_depth > qdepth) {
         dev_ext->queue_depth = qdepth;
         PRINTK(("\tusing default queue depth: %d\n", dev_ext->queue_depth));
