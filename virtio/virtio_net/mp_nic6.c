@@ -2398,11 +2398,12 @@ MPReturnNetBufferLists(NDIS_HANDLE MiniportAdapterContext,
 
         if (old_path_id != cur_path_id) {
             if (old_path_id != (UINT)-1) {
+                /* Kick under the lock, after this path's buffers are added. */
+                VNIF_RX_RING_KICK_ALWAYS(&adapter->path[old_path_id]);
                 NdisReleaseSpinLock(&adapter->path[old_path_id].rx_path_lock);
             }
             old_path_id = cur_path_id;
             NdisAcquireSpinLock(&adapter->path[cur_path_id].rx_path_lock);
-            adapter->path[cur_path_id].rx_should_notify++;
 #ifdef DBG
             acq++;
 #endif
@@ -2421,14 +2422,8 @@ MPReturnNetBufferLists(NDIS_HANDLE MiniportAdapterContext,
         VNIFInterlockedDecrement(adapter->rcv_q[cur_rcv_qidx].n_busy_rcv);
     }
     if (old_path_id != (UINT)-1) {
+        VNIF_RX_RING_KICK_ALWAYS(&adapter->path[old_path_id]);
         NdisReleaseSpinLock(&adapter->path[old_path_id].rx_path_lock);
-    }
-
-    for (cur_path_id = 0; cur_path_id < adapter->num_paths; cur_path_id++) {
-        if (adapter->path[cur_path_id].rx_should_notify != 0) {
-            VNIF_RX_RING_KICK_ALWAYS(&adapter->path[cur_path_id]);
-            adapter->path[cur_path_id].rx_should_notify = 0;
-        }
     }
 #ifdef DBG
     if (acq != 1) {
