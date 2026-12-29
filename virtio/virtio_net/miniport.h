@@ -764,7 +764,6 @@ typedef struct vnif_path_s {
     vnif_poll_context_t rx_poll_context;
     vnif_poll_context_t tx_poll_context;
 #endif
-    UINT                rx_should_notify;
 } vnif_path_t;
 
 /***************************************************************************/
