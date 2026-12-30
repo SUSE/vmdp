@@ -348,23 +348,21 @@ vnif_collapse_tx(PVNIF_ADAPTER adapter,
                  UINT path_id,
                  uint16_t priority_vlan)
 {
-    PPFN_NUMBER pfn_list;
     PUCHAR      pSrc;
     PUCHAR      pDest;
     TCB         *cur_tcb;
     TCB         *tail_tcb;
-    PFN_NUMBER  pfn;
-    ULONG       page_offset;
     ULONG       mdl_len;
     ULONG       bytes_in_page;
     ULONG       dest_len;
     ULONG       cp_len;
     ULONG       len;
+    ULONG       left;
     ULONG       adv_len;
     UINT        sg_idx;
-    UINT        i;
     BOOLEAN     check_for_vlan;
 #ifdef DBG
+    UINT        i;
     UINT        avail_tcbs;
 
     avail_tcbs = vnif_num_in_list(&adapter->path[path_id].tcb_free_list,
@@ -389,131 +387,110 @@ vnif_collapse_tx(PVNIF_ADAPTER adapter,
     adv_len = 0;
     dest_len = 0;
     len = 0;
+    left = data_len;
 
-    while (mdl) {
+    while (mdl && left > 0) {
         DPRINTK(DPRTL_LSO,
             ("  Mdl: mdl %p, ml %d, dl %d, off %d\n",
-            mdl, mdl_len, data_len, mdl_offset));
+            mdl, mdl_len, left, mdl_offset));
 
-        if (mdl_len > data_len) {
-            mdl_len = data_len;
+        if (mdl_len > left) {
+            mdl_len = left;
         }
 
-        page_offset = (ULONG_PTR)pSrc & (PAGE_SIZE - 1);
-        if (priority_vlan == 0
-                && ((mdl_len & (PAGE_SIZE - 1)) == 0)
-                && dest_len == 0 && page_offset == 0) {
-            DPRINTK(DPRTL_LSO, ("  everything aligns.\n"));
-            if (check_for_vlan == TRUE) {
-                if (*(uint16_t *)(pSrc + P8021_TPID_BYTE) == P8021_TPID_TYPE) {
-                    tcb->priority_vlan_adjust = P8021_BYTE_LEN;
+        left -= mdl_len;
+
+        while (mdl_len > 0) {
+            /*
+             * Get the next page only when there is data for it: an MDL may
+             * end exactly at the end of the current page.
+             */
+            if (dest_len == bytes_in_page) {
+                if (IsListEmpty(&adapter->path[path_id].tcb_free_list)) {
+                    DPRINTK(DPRTL_ON,
+                            ("%s: available tcbs at start %d\n",
+                            __func__, avail_tcbs));
+                    return VNIF_TX_NO_TCB;
+                }
+                cur_tcb = (TCB *)RemoveHeadList(
+                    &adapter->path[path_id].tcb_free_list);
+                cur_tcb->next = NULL;
+                pDest = cur_tcb->data;
+                bytes_in_page = PAGE_SIZE;
+                dest_len = 0;
+                tail_tcb->next = cur_tcb;
+                tail_tcb = cur_tcb;
+            }
+
+            if (mdl_len > bytes_in_page) {
+                cp_len = bytes_in_page - dest_len;
+            } else if (mdl_len < bytes_in_page - dest_len) {
+                cp_len = mdl_len;
+            } else {
+                cp_len = bytes_in_page - dest_len;
+            }
+            DPRINTK(DPRTL_LSO, ("    copy d %p s %p len %d\n",
+                                     pDest, pSrc, cp_len));
+
+            if (priority_vlan != 0) {
+                if (dest_len == 0) {
+                    if (cp_len >= P8021_TPID_BYTE) {
+                        adv_len = P8021_TPID_BYTE;
+                        NdisMoveMemory(pDest, pSrc, adv_len);
+                    }
+                } else if (dest_len <= ETH_ADDRESS_SIZE) {
+                    if (cp_len >= P8021_TPID_BYTE - dest_len) {
+                        adv_len = P8021_TPID_BYTE - dest_len;
+                        NdisMoveMemory(pDest, pSrc, adv_len);
+                    }
+                }
+                if (adv_len != 0) {
                     DPRINTK(DPRTL_PRI,
-                            ("%s: vlan embedded in packet page aligned\n",
-                             __func__));
+                        ("mdl_len %d dest_len %d cp_len %d adv_len %d\n",
+                        mdl_len, dest_len, cp_len, adv_len));
+                    dest_len += adv_len + P8021_BYTE_LEN;
+                    len += adv_len + P8021_BYTE_LEN;
+                    cp_len -= adv_len;
+                    mdl_len -= adv_len;
+                    pSrc += adv_len;
+                    pDest += adv_len;
+                    *(uint16_t *)pDest = P8021_TPID_TYPE;
+                    pDest += sizeof(uint16_t);
+                    *(uint16_t *)pDest = priority_vlan;
+                    pDest += sizeof(uint16_t);
+                    priority_vlan = 0;
+
+                    /* Add back the P8021_BYTE_LEN to the page now that
+                     * the priority/vlan info has been copyied to the
+                     * page and dest_len has included it as well. */
+                    bytes_in_page += P8021_BYTE_LEN;
                 }
-                check_for_vlan = FALSE;
             }
-            pfn_list = MmGetMdlPfnArray(mdl);
-            for (i = 0; len < mdl_len; i++) {
-                pfn = pfn_list[i];
-                tcb->sg[sg_idx].phys_addr = ((uint64_t)pfn << PAGE_SHIFT);
-                tcb->sg[sg_idx].len = PAGE_SIZE;
+
+            if (cp_len != 0) {
+                NdisMoveMemory(pDest, pSrc, cp_len);
+                mdl_len -= cp_len;
+                pDest += cp_len;
+                pSrc += cp_len;
+                dest_len += cp_len;
+                len += cp_len;
+            }
+
+            DPRINTK(DPRTL_LSO,
+                ("    cp %p, len %d, dlen %d, tlen %d.\n",
+                cur_tcb->data, cp_len, dest_len, len));
+
+            /* Have we have filled up the current page? */
+            if (dest_len == bytes_in_page) {
+                tcb->sg[sg_idx].phys_addr = bytes_in_page == PAGE_SIZE ?
+                    cur_tcb->data_pa.QuadPart :
+                    cur_tcb->data_pa.QuadPart + adapter->buffer_offset;
+
+                tcb->sg[sg_idx].len = bytes_in_page;
                 tcb->sg[sg_idx].offset = 0;
-                tcb->sg[sg_idx].pfn = (ULONG)pfn;
+                tcb->sg[sg_idx].pfn =
+                    phys_to_mfn(cur_tcb->data_pa.QuadPart);
                 sg_idx++;
-                len += PAGE_SIZE;
-            }
-        } else {
-            while (mdl_len > 0) {
-                if (mdl_len > bytes_in_page) {
-                    cp_len = bytes_in_page - dest_len;
-                } else if (mdl_len < bytes_in_page - dest_len) {
-                    cp_len = mdl_len;
-                } else {
-                    cp_len = bytes_in_page - dest_len;
-                }
-                DPRINTK(DPRTL_LSO, ("    copy d %p s %p len %d\n",
-                                         pDest, pSrc, cp_len));
-
-                if (priority_vlan != 0) {
-                    if (dest_len == 0) {
-                        if (cp_len >= P8021_TPID_BYTE) {
-                            adv_len = P8021_TPID_BYTE;
-                            NdisMoveMemory(pDest, pSrc, adv_len);
-                        }
-                    } else if (dest_len <= ETH_ADDRESS_SIZE) {
-                        if (cp_len >= P8021_TPID_BYTE - dest_len) {
-                            adv_len = P8021_TPID_BYTE - dest_len;
-                            NdisMoveMemory(pDest, pSrc, adv_len);
-                        }
-                    }
-                    if (adv_len != 0) {
-                        DPRINTK(DPRTL_PRI,
-                            ("mdl_len %d dest_len %d cp_len %d adv_len %d\n",
-                            mdl_len, dest_len, cp_len, adv_len));
-                        dest_len += adv_len + P8021_BYTE_LEN;
-                        len += adv_len + P8021_BYTE_LEN;
-                        cp_len -= adv_len;
-                        mdl_len -= adv_len;
-                        pSrc += adv_len;
-                        pDest += adv_len;
-                        *(uint16_t *)pDest = P8021_TPID_TYPE;
-                        pDest += sizeof(uint16_t);
-                        *(uint16_t *)pDest = priority_vlan;
-                        pDest += sizeof(uint16_t);
-                        priority_vlan = 0;
-
-                        /* Add back the P8021_BYTE_LEN to the page now that
-                         * the priority/vlan info has been copyied to the
-                         * page and dest_len has included it as well. */
-                        bytes_in_page += P8021_BYTE_LEN;
-                    }
-                }
-
-                if (cp_len != 0) {
-                    NdisMoveMemory(pDest, pSrc, cp_len);
-                    mdl_len -= cp_len;
-                    pDest += cp_len;
-                    pSrc += cp_len;
-                    dest_len += cp_len;
-                    len += cp_len;
-                }
-
-                DPRINTK(DPRTL_LSO,
-                    ("    cp %p, len %d, dlen %d, tlen %d.\n",
-                    cur_tcb->data, cp_len, dest_len, len));
-
-                /* Have we have filled up the current page? */
-                if (dest_len == bytes_in_page) {
-                    tcb->sg[sg_idx].phys_addr = bytes_in_page == PAGE_SIZE ?
-                        cur_tcb->data_pa.QuadPart :
-                        cur_tcb->data_pa.QuadPart + adapter->buffer_offset;
-
-                    tcb->sg[sg_idx].len = bytes_in_page;
-                    tcb->sg[sg_idx].offset = 0;
-                    tcb->sg[sg_idx].pfn =
-                        phys_to_mfn(cur_tcb->data_pa.QuadPart);
-                    sg_idx++;
-
-                    if (mdl_len) {
-                        if (!IsListEmpty(
-                                &adapter->path[path_id].tcb_free_list)) {
-                            cur_tcb = (TCB *)RemoveHeadList(
-                                &adapter->path[path_id].tcb_free_list);
-                            cur_tcb->next = NULL;
-                            pDest = cur_tcb->data;
-                            bytes_in_page = PAGE_SIZE;
-                            dest_len = 0;
-                            tail_tcb->next = cur_tcb;
-                            tail_tcb = cur_tcb;
-                        } else {
-                            DPRINTK(DPRTL_ON,
-                                    ("%s: available tcbs at start %d\n",
-                                    __func__, avail_tcbs));
-                            return VNIF_TX_NO_TCB;
-                        }
-                    }
-                }
             }
         }
         NdisGetNextMdl(mdl, &mdl);
@@ -529,7 +506,7 @@ vnif_collapse_tx(PVNIF_ADAPTER adapter,
         }
     }
 
-    if (dest_len) {
+    if (dest_len && dest_len != bytes_in_page) {
         DPRINTK(DPRTL_LSO,
             ("vnif_collapse_tx out: dlen %d, tlen %d sg_idx %d.\n",
             dest_len, len, sg_idx));
