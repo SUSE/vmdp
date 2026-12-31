@@ -26,6 +26,8 @@ For an unattended installation:
 setup.exe /lic_accepted /auto_reboot
 ```
 
+When you update an existing installation, add `/preserve_net_params`: by default, setup resets the advanced settings of the network adapter.
+
 To install Windows directly on a virtio disk, attach the ISO as a second CD-ROM. On the "Where do you want to install Windows" screen, select "Load driver" and choose the folder that matches your version of Windows. Run `setup.exe` after the installation to get the other drivers.
 
 ## Supported Windows versions
