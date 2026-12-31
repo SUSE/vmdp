@@ -1,0 +1,71 @@
+name: Bug report
+description: A driver or the installer does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. Remove host names, IP addresses and customer data, and do not attach a memory dump.
+        For a security problem, use the [security policy](https://github.com/SUSE/vmdp/security/policy) instead.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - pvvxblk (virtio-blk disk)
+        - pvvxscsi (virtio-scsi disk)
+        - pvvxnet (network)
+        - pvvxbn (balloon, Xen bus)
+        - Other driver
+        - Installer (setup.exe)
+        - Other or not sure
+    validations:
+      required: true
+  - type: input
+    id: vmdp
+    attributes:
+      label: VMDP version
+      description: Name of the ISO or of the container image, and driver version if you know it.
+      placeholder: VMDP-WIN-2.5.7-Community.iso, pvvxnet 2.6.1.58
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows Server 2022 Datacenter, build 20348.2700
+    validations:
+      required: true
+  - type: input
+    id: hypervisor
+    attributes:
+      label: Hypervisor and version
+      placeholder: KVM on SLES 15 SP7 (QEMU 9.2), Harvester 1.9.1, Xen 4.20
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens
+      description: What you see, and what you expected. For a blue screen, give the bug check code and its four parameters.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Say also if it happens every time, and if an earlier VMDP version works.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: VM configuration
+      description: Number of vCPUs, memory, disk and network settings. The libvirt or KubeVirt definition is the most useful.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Windows event log entries, or QEMU messages from the same moment.
+      render: text
