@@ -6,6 +6,8 @@ This repository contains the driver source code and the Community builds. The sa
 
 [Latest release](https://github.com/SUSE/vmdp/releases/latest) | [Product documentation](https://documentation.suse.com/sle-vmdp/2.5/) | [Report a problem](https://github.com/SUSE/vmdp/issues)
 
+On this page: [Quickstart](#quickstart) | [Supported Windows versions](#supported-windows-versions) | [Drivers](#drivers) | [Community and commercial builds](#community-and-commercial-builds) | [Building the drivers](#building-the-drivers) | [Contributing](#contributing) | [License](#license)
+
 ## Quickstart
 
 On an existing Windows VM:
