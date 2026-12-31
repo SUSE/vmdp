@@ -4,7 +4,7 @@ VMDP provides paravirtualized drivers for Microsoft Windows virtual machines run
 
 This repository contains the driver source code and the Community builds. The same drivers are used in the commercial SUSE product.
 
-[Latest release](https://github.com/SUSE/vmdp/releases/latest) | [Product documentation](https://documentation.suse.com/sle-vmdp/2.5/) | [Report a problem](https://github.com/SUSE/vmdp/issues)
+[Latest release](https://github.com/SUSE/vmdp/releases/latest) | [Product documentation](https://documentation.suse.com/sle-vmdp/2.5/) | [Report a problem](https://github.com/SUSE/vmdp/issues) | [Roadmap](https://github.com/SUSE/vmdp/milestones)
 
 On this page: [Quickstart](#quickstart) | [Supported Windows versions](#supported-windows-versions) | [Drivers](#drivers) | [Community and commercial builds](#community-and-commercial-builds) | [Building the drivers](#building-the-drivers) | [Contributing](#contributing) | [License](#license)
 
@@ -38,7 +38,7 @@ To install Windows directly on a virtio disk, attach the ISO as a second CD-ROM.
 | Server 2019, Windows 10 | `Server2019-Win10` |
 | Server 2016 | `Server2016` |
 
-The ISO also contains drivers for Windows Server 2012 and 2012 R2. These drivers have not been updated in the latest releases.
+The ISO also contains drivers for Windows Server 2012 and 2012 R2. These drivers have not been updated in the latest releases. In the Community ISO they are signed by SUSE only, so Windows loads them only in test signing mode.
 
 ## Drivers
 
