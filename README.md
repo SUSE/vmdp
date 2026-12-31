@@ -6,6 +6,8 @@ This repository contains the driver source code and the Community builds. The sa
 
 [Latest release](https://github.com/SUSE/vmdp/releases/latest) | [Product documentation](https://documentation.suse.com/sle-vmdp/2.5/) | [Report a problem](https://github.com/SUSE/vmdp/issues)
 
+On this page: [Quickstart](#quickstart) | [Supported Windows versions](#supported-windows-versions) | [Drivers](#drivers) | [Community and commercial builds](#community-and-commercial-builds) | [Building the drivers](#building-the-drivers) | [Contributing](#contributing) | [License](#license)
+
 ## Quickstart
 
 On an existing Windows VM:
@@ -23,6 +25,8 @@ For an unattended installation:
 ```bat
 setup.exe /lic_accepted /auto_reboot
 ```
+
+When you update an existing installation, add `/preserve_net_params`: by default, setup resets the advanced settings of the network adapter.
 
 To install Windows directly on a virtio disk, attach the ISO as a second CD-ROM. On the "Where do you want to install Windows" screen, select "Load driver" and choose the folder that matches your version of Windows. Run `setup.exe` after the installation to get the other drivers.
 
