@@ -126,6 +126,8 @@ typedef struct _FDO_DEVICE_EXTENSION {
     KEVENT                      deflate_event;
     KDPC                        dpc;
     KSPIN_LOCK                  balloon_lock;
+    PKEVENT                     low_mem_event;
+    HANDLE                      low_mem_handle;
     virtio_bln_mdl_list_t       mdl_list;
     virtio_bln_pfn_t            *pfn_list;
     virtio_bln_pfn_t            num_pfns;

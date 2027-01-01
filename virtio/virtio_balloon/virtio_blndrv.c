@@ -128,6 +128,7 @@ virtio_bln_add_device(IN PDRIVER_OBJECT DriverObject, IN PDEVICE_OBJECT pdo)
     PDEVICE_OBJECT fdo;
     vbln_dev_extn_t *fdx;
     UNICODE_STRING virtio_balloon_dev_name;
+    UNICODE_STRING low_mem_name;
 
     PAGED_CODE();
 
@@ -197,6 +198,12 @@ virtio_bln_add_device(IN PDRIVER_OBJECT DriverObject, IN PDEVICE_OBJECT pdo)
     fdx->mdl_list.head = NULL;
     fdx->mdl_list.tail = NULL;
     fdx->PendingSIrp = NULL;
+
+    /* Signaled by Windows when available memory runs low. */
+    RtlInitUnicodeString(&low_mem_name,
+                         L"\\KernelObjects\\LowMemoryCondition");
+    fdx->low_mem_event = IoCreateNotificationEvent(&low_mem_name,
+                                                   &fdx->low_mem_handle);
 
     fdo->Flags |= DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
@@ -320,6 +327,9 @@ virtio_bln_dispatch_pnp(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 
         /* Seems we crash if we try to print from here down. */
         IoDetachDevice(fdx->LowerDevice);
+        if (fdx->low_mem_event) {
+            ZwClose(fdx->low_mem_handle);
+        }
         IoDeleteDevice(DeviceObject);
         return status;
 

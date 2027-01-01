@@ -197,7 +197,6 @@ virtio_bln_alloc_pages(vbln_dev_extn_t *fdx, virtio_bln_ulong_t target)
     PHYSICAL_ADDRESS low, high, skip;
     KLOCK_QUEUE_HANDLE lh;
     PMDL mdl, mdl_list;
-    LARGE_INTEGER timeout;
     virtio_bln_ulong_t i;
     virtio_bln_pfn_t pfn;
 
@@ -214,15 +213,16 @@ virtio_bln_alloc_pages(vbln_dev_extn_t *fdx, virtio_bln_ulong_t target)
 
     mdl_list = NULL;
     for (i = 0; i < target; i++) {
-        mdl = MmAllocatePagesForMdl(low, high, skip, PAGE_SIZE);
-        if (mdl) {
-            mdl->Next = mdl_list;
-            mdl_list = mdl;
-        } else {
-            timeout.QuadPart = -10000000; /* 1 second */
-            KeDelayExecutionThread(KernelMode, FALSE, &timeout);
+        /* Leave Windows enough memory to keep running. */
+        if (fdx->low_mem_event && KeReadStateEvent(fdx->low_mem_event)) {
             break;
         }
+        mdl = MmAllocatePagesForMdl(low, high, skip, PAGE_SIZE);
+        if (mdl == NULL) {
+            break;
+        }
+        mdl->Next = mdl_list;
+        mdl_list = mdl;
     }
 
     KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
@@ -241,7 +241,7 @@ virtio_bln_alloc_pages(vbln_dev_extn_t *fdx, virtio_bln_ulong_t target)
     if (fdx->num_pfns) {
         virtio_bln_tell_host(fdx, fdx->inflate_q, &fdx->inflate_event);
     }
-    return target;
+    return fdx->num_pfns;
 }
 
 static void
@@ -282,6 +282,13 @@ virtio_bln_balloon_pages(vbln_dev_extn_t *fdx)
             RPRINTK(DPRTL_ON, ("virtio_bln_balloon_pages: alloc %d.\n",
                                target_pages));
             actual_pages = virtio_bln_alloc_pages(fdx, target_pages);
+            if (actual_pages < (virtio_bln_ulong_t)target_pages
+                    && actual_pages < MAX_PFN_ENTRIES) {
+                /* Retrying would take every page Windows manages to free. */
+                PRINTK(("%s: low memory, balloon stopped at %d pages.\n",
+                        VDEV_DRIVER_NAME, fdx->num_pages));
+                target_pages = (int32_t)actual_pages;
+            }
         } else if (target_pages < 0) {
             RPRINTK(DPRTL_ON, ("virtio_bln_balloon_pages: free %d.\n",
                                target_pages));
