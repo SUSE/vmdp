@@ -119,6 +119,7 @@
 #define VNIF_MIN_REG_LINK_SPEED     10          /* 10 Mbps */
 #define VNIF_MAX_REG_LINK_SPEED     10000       /* 10 Gbps */
 #define VNIF_DEFAULT_REG_LINK_SPEED 10000       /* 10 Gbps */
+#define VNIF_OLD_DEFAULT_REG_LINK_SPEED 1000    /* 1 Gbps, up to 2.6.1.60 */
 #define VNIF_BASE_LINK_SPEED        1000000ull
 #define VNIF_MAX_LINK_SPEED   (VNIF_BASE_LINK_SPEED * VNIF_MAX_REG_LINK_SPEED)
 
