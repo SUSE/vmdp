@@ -305,7 +305,7 @@ BOOLEAN EvtchnISR(void *context)
     while (l1 != 0) {
         l1i = XbBitScanForwardCompat((xen_long_t *)&l1);
         l1 &= ~(1 << l1i);
-        while ((l2 = s->evtchn_pending[l1i] & ~s->evtchn_mask[l1i])) {
+        while ((l2 = s->evtchn_pending[l1i] & ~s->evtchn_mask[l1i]) != 0) {
             port = (l1i * sizeof(xen_ulong_t) * 8)
                 + XbBitScanForwardCompat((xen_long_t *)&l2);
             DPRINTK(DPRTL_EVTCHN, (", port %x", port));
