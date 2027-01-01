@@ -396,7 +396,9 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
             REVERSE_BYTES(&lpage->OptimalTransferLength,
                           &dev_ext->info.opt_io_size);
             if (IS_BIT_SET(dev_ext->features, VIRTIO_BLK_F_DISCARD)) {
-                ULONG max_discard_sectors = dev_ext->info.max_discard_sectors;
+                /* The device counts 512-byte sectors, UNMAP logical blocks. */
+                ULONG max_discard_blocks = dev_ext->info.max_discard_sectors
+                    / (dev_ext->info.blk_size / SECTOR_SIZE);
                 ULONG discard_sector_alignment = 0;
                 ULONG opt_unmap_granularity =
                     dev_ext->info.discard_sector_alignment
@@ -404,7 +406,7 @@ virtio_blk_inquery_data(virtio_sp_dev_ext_t *dev_ext, PSCSI_REQUEST_BLOCK srb)
 
                 page_len = 0x3c;
                 REVERSE_BYTES(&lpage->MaximumUnmapLBACount,
-                              &max_discard_sectors);
+                              &max_discard_blocks);
                 REVERSE_BYTES(&lpage->MaximumUnmapBlockDescriptorCount,
                               &dev_ext->info.max_discard_seg);
                 REVERSE_BYTES(&lpage->OptimalUnmapGranularity,
