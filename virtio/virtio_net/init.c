@@ -1068,11 +1068,11 @@ VNIFReadRegParameters(PVNIF_ADAPTER adapter)
         RPRINTK(DPRTL_INIT,
             ("VNIF: NdisReadConfiguration LinkSpeed (%lld) status %x\n",
              adapter->ul64LinkSpeed, status));
-    }
-    if (adapter->ul64LinkSpeed > VNIF_MAX_REG_LINK_SPEED) {
-        adapter->ul64LinkSpeed = VNIF_MAX_REG_LINK_SPEED;
-    } else if (adapter->ul64LinkSpeed < VNIF_MIN_REG_LINK_SPEED) {
-        adapter->ul64LinkSpeed = VNIF_MIN_REG_LINK_SPEED;
+        if (adapter->ul64LinkSpeed > VNIF_MAX_REG_LINK_SPEED) {
+            adapter->ul64LinkSpeed = VNIF_MAX_REG_LINK_SPEED;
+        } else if (adapter->ul64LinkSpeed < VNIF_MIN_REG_LINK_SPEED) {
+            adapter->ul64LinkSpeed = VNIF_MIN_REG_LINK_SPEED;
+        }
     }
     adapter->ul64LinkSpeed *= VNIF_BASE_LINK_SPEED;
 
