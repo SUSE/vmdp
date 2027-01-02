@@ -36,7 +36,7 @@ TARGETLIBS=$(SDK_LIB_PATH)\shell32.lib \
     $(SDK_LIB_PATH)\setupapi.lib \
     $(SDK_LIB_PATH)\shlwapi.lib \
     $(SDK_LIB_PATH)\version.lib \
-    $(SDK_LIB_PATH)\wbemuuid.lib  \
+    $(SDK_LIB_PATH)\pdh.lib  \
     $(SDK_LIB_PATH)\ole32.lib     \
     $(SDK_LIB_PATH)\Advapi32.lib
 
