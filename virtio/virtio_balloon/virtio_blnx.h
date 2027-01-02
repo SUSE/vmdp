@@ -31,6 +31,7 @@
 
 #define PVCTRL_USE_BALLOONING       0x04
 #define PVCTRL_DISABLE_MEM_STATS    0x20
+#define PVCTRL_FREE_PAGE_REPORT     0x200
 #define VIRTIO_BALLOON_DEVICE_KEY_WSTR  L"virtio_balloon\\Parameters\\Device"
 
 #endif

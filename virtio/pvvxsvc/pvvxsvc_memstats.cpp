@@ -26,189 +26,98 @@
 
 #include "pvvxsvc.h"
 #include <stdio.h>
-#include <Wbemidl.h>
+#include <Pdh.h>
+#include <PdhMsg.h>
+#include <Psapi.h>
 
-IWbemLocator *g_locator;
-IWbemServices *g_server;
+static PDH_HQUERY g_query;
 
-#pragma warning(default : 4201)
+static struct {
+    LPCWSTR path;
+    uint16_t tag;
+    BOOL pages;
+    PDH_HCOUNTER counter;
+} g_counters[] = {
+    {L"\\Memory\\Pages Input/sec", VIRTIO_BALLOON_S_SWAP_IN, TRUE, NULL},
+    {L"\\Memory\\Pages Output/sec", VIRTIO_BALLOON_S_SWAP_OUT, TRUE, NULL},
+    {L"\\Memory\\Page Reads/sec", VIRTIO_BALLOON_S_MAJFLT, FALSE, NULL},
+    {L"\\Memory\\Page Faults/sec", VIRTIO_BALLOON_S_MINFLT, FALSE, NULL},
+};
 
 void co_cleanup(void)
 {
-    if (g_locator) {
-        g_locator->Release();
-        g_locator = NULL;
+    uint16_t i;
+
+    PdhCloseQuery(g_query);
+    g_query = NULL;
+    for (i = 0; i < ARRAYSIZE(g_counters); i++) {
+        g_counters[i].counter = NULL;
     }
-    if (g_server) {
-        g_server->Release();
-        g_server = NULL;
-    }
-    CoUninitialize();
 }
 
+/* WMI returns the same counters but keeps its host process busy. */
 BOOL co_init(void)
 {
-    HRESULT status  = S_OK;
-    BOOL initialized;
+    return PdhOpenQuery(NULL, 0, &g_query) == ERROR_SUCCESS;
+}
 
-    status = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(status)) {
-        printf("Cannot initialize COM");
-        return FALSE;
-    }
-    initialized = TRUE;
-
-    status = CoInitializeSecurity(NULL,
-                                 -1,
-                                 NULL,
-                                 NULL,
-                                 RPC_C_AUTHN_LEVEL_PKT,
-                                 RPC_C_IMP_LEVEL_IMPERSONATE,
-                                 NULL,
-                                 EOAC_NONE,
-                                 0);
-
-    if (FAILED(status)) {
-        printf("Cannot initialize security\n");
-        return FALSE;
-    }
-
-    status = CoCreateInstance(CLSID_WbemLocator,
-                              NULL,
-                              CLSCTX_INPROC_SERVER,
-                              IID_IWbemLocator,
-                              (LPVOID *)&g_locator);
-    if (FAILED(status)) {
-        printf("Cannot create instance");
-        return FALSE;
-    }
-
-    status = g_locator->ConnectServer((BSTR)L"root\\cimv2",
-                                      NULL,
-                                      NULL,
-                                      0L,
-                                      0L,
-                                      NULL,
-                                      NULL,
-                                      &g_server);
-    if (FAILED(status)) {
-        printf("Cannot connect to wmi server");
-        co_cleanup();
-        return FALSE;
-    }
-
-    status = CoSetProxyBlanket(g_server,
-                               RPC_C_AUTHN_WINNT,
-                               RPC_C_AUTHZ_NONE,
-                               NULL,
-                               RPC_C_AUTHN_LEVEL_CALL,
-                               RPC_C_IMP_LEVEL_IMPERSONATE,
-                               NULL,
-                               EOAC_NONE);
-    if (FAILED(status)) {
-        printf("Cannot set proxy blanket");
-        co_cleanup();
-        return FALSE;
-    }
-    return TRUE;
+static void
+mem_set_stat(virtio_bln_stat_t *mstat, uint16_t tag, uint64_t val)
+{
+    mstat[tag].tag = tag;
+    mstat[tag].val = val;
 }
 
 BOOL
 mem_update(virtio_bln_stat_t *mstat)
 {
-    MEMORYSTATUSEX statex = {sizeof(statex)};
-    IEnumWbemClassObject *enumerator = NULL;
-    IWbemClassObject *memory = NULL;
-    ULONG retcnt;
-    VARIANT var_val = {0};
-    HRESULT status  = S_OK;
+    PERFORMANCE_INFORMATION pi = {sizeof(pi)};
+    PDH_RAW_COUNTER raw;
+    uint16_t i;
 
-    status = g_server->ExecQuery(
-        (BSTR)L"WQL",
-        (BSTR)L"SELECT * FROM Win32_PerfFormattedData_PerfOS_Memory",
-        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-        NULL,
-        &enumerator);
-
-    if (FAILED(status)) {
-        printf("Cannot execute query");
-        return FALSE;
+    for (i = 0; i < VIRTIO_BALLOON_S_NR; i++) {
+        mem_set_stat(mstat, i, (uint64_t)-1);
     }
 
-    while (enumerator) {
-        status = enumerator->Next(WBEM_INFINITE,
-                                  1L,
-                                  &memory,
-                                  &retcnt);
-        if (retcnt == 0) {
-            break;
-        }
-
-        status = memory->Get(L"PagesInputPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PagesInputPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_SWAP_IN].tag = VIRTIO_BALLOON_S_SWAP_IN;
-        mstat[VIRTIO_BALLOON_S_SWAP_IN].val = var_val.ullVal;
-
-        status = memory->Get(L"PagesOutputPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PagesOutputPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_SWAP_OUT].tag = VIRTIO_BALLOON_S_SWAP_OUT;
-        mstat[VIRTIO_BALLOON_S_SWAP_OUT].val = var_val.ullVal;
-
-        status = memory->Get(L"PageReadsPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PageReadsPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_MAJFLT].tag = VIRTIO_BALLOON_S_MAJFLT;
-        mstat[VIRTIO_BALLOON_S_MAJFLT].val = var_val.ullVal;
-
-        status = memory->Get(L"PageFaultsPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PageFaultsPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_MINFLT].tag = VIRTIO_BALLOON_S_MINFLT;
-        mstat[VIRTIO_BALLOON_S_MINFLT].val = var_val.ullVal;
-
-        if (GlobalMemoryStatusEx(&statex)) {
-            mstat[VIRTIO_BALLOON_S_MEMFREE].tag = VIRTIO_BALLOON_S_MEMFREE;
-            mstat[VIRTIO_BALLOON_S_MEMFREE].val = statex.ullAvailPhys;
-
-            mstat[VIRTIO_BALLOON_S_MEMTOT].tag = VIRTIO_BALLOON_S_MEMTOT;
-            mstat[VIRTIO_BALLOON_S_MEMTOT].val = statex.ullTotalPhys;
-        } else {
-            mstat[VIRTIO_BALLOON_S_MEMFREE].tag = VIRTIO_BALLOON_S_MEMFREE;
-            mstat[VIRTIO_BALLOON_S_MEMFREE].val = (uint64_t)-1;
-
-            mstat[VIRTIO_BALLOON_S_MEMTOT].tag = VIRTIO_BALLOON_S_MEMTOT;
-            mstat[VIRTIO_BALLOON_S_MEMTOT].val = (uint64_t)-1;
-        }
-        memory->Release();
+    if (GetPerformanceInfo(&pi, sizeof(pi))) {
+        /*
+         * Available memory includes the standby cache, which Windows gives
+         * back on demand.  Hosts compute the memory in use as total - free.
+         */
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_MEMFREE,
+            (uint64_t)pi.PhysicalAvailable * pi.PageSize);
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_AVAIL,
+            (uint64_t)pi.PhysicalAvailable * pi.PageSize);
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_MEMTOT,
+            (uint64_t)pi.PhysicalTotal * pi.PageSize);
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_CACHES,
+            (uint64_t)pi.SystemCache * pi.PageSize);
     }
-    enumerator->Release();
+
+    /*
+     * Windows may lack these counters, at boot or when its registry of
+     * counters is damaged: report the rest, and try again next time.
+     */
+    for (i = 0; i < ARRAYSIZE(g_counters); i++) {
+        if (g_counters[i].counter == NULL
+                && PdhAddEnglishCounter(g_query, g_counters[i].path, 0,
+                                        &g_counters[i].counter)
+                    != ERROR_SUCCESS) {
+            g_counters[i].counter = NULL;
+        }
+    }
+    PdhCollectQueryData(g_query);
+
+    /* The raw value is a running total, which is what the host expects. */
+    for (i = 0; i < ARRAYSIZE(g_counters); i++) {
+        if (g_counters[i].counter != NULL
+                && PdhGetRawCounterValue(g_counters[i].counter, NULL, &raw)
+                    == ERROR_SUCCESS
+                && (raw.CStatus == PDH_CSTATUS_VALID_DATA
+                    || raw.CStatus == PDH_CSTATUS_NEW_DATA)) {
+            mem_set_stat(mstat, g_counters[i].tag, (uint64_t)raw.FirstValue
+                * (g_counters[i].pages ? pi.PageSize : 1));
+        }
+    }
     return TRUE;
 }

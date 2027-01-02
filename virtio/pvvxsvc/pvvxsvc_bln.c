@@ -58,6 +58,7 @@ pvvxsvc_balloon_mem_stats(LPVOID lParam)
                            mstat, (DWORD)sizeof(mstat), NULL, NULL)) {
                 pvvxsvc_report_event(PVVXSVC_NAME,
                                      TEXT("IOCTL_REPORT_MEMORY_USAGE failed"));
+                CloseHandle(h);
                 break;
             }
             CloseHandle(h);

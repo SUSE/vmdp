@@ -74,8 +74,7 @@ virtio_bln_dispatch_power(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     switch (stack->MinorFunction) {
     case IRP_MN_SET_POWER:
-        status = PciDrvDispatchSetPowerState(DeviceObject, Irp);
-        status = PciDrvDispatchPowerDefault(DeviceObject, Irp);
+        status = wdm_set_power(DeviceObject, Irp, PciDrvDispatchSetPowerState);
         break;
 
     case IRP_MN_QUERY_POWER:
@@ -141,9 +140,10 @@ PciDrvDispatchSetPowerState(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                    fdx->power_state == PowerSystemHibernate) {
             PRINTK(("virtio_bln: powering on psp %d.\n",
                 fdx->presuspend_page_cnt));
-            wdm_device_virtio_init(fdx);
-            virtio_bln_balloon_pages(fdx);
-            fdx->power_state = PowerSystemWorking;
+            if (NT_SUCCESS(wdm_device_virtio_init(fdx))) {
+                fdx->power_state = PowerSystemWorking;
+                virtio_bln_schedule_worker(fdx);
+            }
         }
     }
     return STATUS_SUCCESS;

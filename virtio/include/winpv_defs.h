@@ -265,6 +265,7 @@
 #define PVCTRL_DISABLE_FORCED_SHUTDOWN          0x40
 #define XENBUS_PVCTRL_NO_MASTER_CONTROLLER      0x80
 #define XENBUS_PVCTRL_MIGRATE_DO_INTERRUPTS     0x100
+#define PVCTRL_FREE_PAGE_REPORT                 0x200
 
 /* Match to xen/public/sched.h */
 #define XENBUS_SHUTDOWN     0  /* Domain exited normally. Clean up and kill. */

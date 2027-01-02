@@ -69,6 +69,15 @@
 
 #define VIRTIO_BALLOON_F_MUST_TELL_HOST 0 /* Tell before reclaiming pages */
 #define VIRTIO_BALLOON_F_STATS_VQ       1 /* Memory status virtqueue */
+#define VIRTIO_BALLOON_F_FREE_PAGE_HINT 3 /* Free page hint virtqueue */
+#define VIRTIO_BALLOON_F_REPORTING      5 /* Free page reporting virtqueue */
+
+/* Free pages are reported to the host in 2 MB chunks. */
+#define REPORT_CHUNK_SIZE       (2 * 1024 * 1024)
+#define REPORT_CHUNK_PAGES      (REPORT_CHUNK_SIZE / PAGE_SIZE)
+#define REPORT_MAX_CHUNKS       16
+#define REPORT_WINDOW_SIZE      (REPORT_MAX_CHUNKS * REPORT_CHUNK_SIZE)
+#define REPORT_INTERVAL_SEC     30
 
 typedef uint32_t virtio_bln_pfn_t;
 typedef int32_t virtio_bln_long_t;
@@ -121,12 +130,19 @@ typedef struct _FDO_DEVICE_EXTENSION {
     virtio_queue_t              *inflate_q;
     virtio_queue_t              *deflate_q;
     virtio_queue_t              *stat_q;
+    virtio_queue_t              *report_q;
+    KEVENT                      report_event;
+    KEVENT                      report_stop_event;
+    PKTHREAD                    report_thread;
+    PMDL                        report_mdl;
     virtio_bln_stat_t           *stats;
     uint64_t                    guest_features;
     KEVENT                      inflate_event;
     KEVENT                      deflate_event;
     KDPC                        dpc;
     KSPIN_LOCK                  balloon_lock;
+    PKEVENT                     low_mem_event;
+    HANDLE                      low_mem_handle;
     virtio_bln_mdl_list_t       mdl_list;
     virtio_bln_pfn_t            *pfn_list;
     virtio_bln_pfn_t            num_pfns;
@@ -137,6 +153,7 @@ typedef struct _FDO_DEVICE_EXTENSION {
     BOOLEAN                     IsFdo;
     BOOLEAN                     tell_host_first;
     BOOLEAN                     worker_running;
+    volatile BOOLEAN            config_changed;
     BOOLEAN                     backend_wants_mem_stats;
     BOOLEAN                     has_new_mem_stats;
     IRP                         *PendingSIrp;
@@ -161,7 +178,7 @@ KDEFERRED_ROUTINE virtio_bln_dpc;
 
 virtio_bln_ulong_t virtio_bln_free_pages(vbln_dev_extn_t *fdx,
                                          virtio_bln_ulong_t target);
-void virtio_bln_balloon_pages(vbln_dev_extn_t *fdx);
+void virtio_bln_schedule_worker(vbln_dev_extn_t *fdx);
 void virtio_bln_update_stats(vbln_dev_extn_t *fdx);
 void virtio_bln_suspend(vbln_dev_extn_t *fdx);
 void virtio_bln_destroy(vbln_dev_extn_t *fdx);
