@@ -121,6 +121,7 @@ typedef struct _FDO_DEVICE_EXTENSION {
     PDEVICE_OBJECT              LowerDevice;
     UNICODE_STRING              ifname;
     SYSTEM_POWER_STATE          power_state;
+    PIRP                        system_power_irp;
 
     virtio_device_t             vdev;
     virtio_bar_t                vbar[PCI_TYPE0_ADDRESSES];

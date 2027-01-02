@@ -51,6 +51,8 @@ void wdm_device_powerdown(struct _FDO_DEVICE_EXTENSION *fdx);
 VOID wdm_fdo_stop_device(IN PDEVICE_OBJECT fdo);
 VOID wdm_fdo_remove_device(IN PDEVICE_OBJECT fdo);
 NTSTATUS wdm_send_irp_synchronous(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);
+NTSTATUS wdm_set_power(IN PDEVICE_OBJECT fdo, IN PIRP Irp,
+                       IN PDRIVER_DISPATCH set_state);
 
 KSERVICE_ROUTINE wdm_device_isr;
 KMESSAGE_SERVICE_ROUTINE wdm_device_interrupt_message_service;
