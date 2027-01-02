@@ -27,6 +27,7 @@
 #include "pvvxsvc.h"
 #include <stdio.h>
 #include <Wbemidl.h>
+#include <Psapi.h>
 
 IWbemLocator *g_locator;
 IWbemServices *g_server;
@@ -113,100 +114,81 @@ BOOL co_init(void)
     return TRUE;
 }
 
+static void
+mem_set_stat(virtio_bln_stat_t *mstat, uint16_t tag, uint64_t val)
+{
+    mstat[tag].tag = tag;
+    mstat[tag].val = val;
+}
+
+/* The raw class holds running totals, which is what the host expects. */
+static uint64_t
+mem_get_counter(IWbemClassObject *memory, LPCWSTR name, uint64_t unit)
+{
+    VARIANT var_val;
+    uint64_t val = (uint64_t)-1;
+
+    VariantInit(&var_val);
+    if (SUCCEEDED(memory->Get(name, 0, &var_val, NULL, NULL))
+            && var_val.vt == VT_I4) {
+        val = (uint64_t)var_val.ulVal * unit;
+    } else {
+        printf("Cannot get %ls\n", name);
+    }
+    VariantClear(&var_val);
+    return val;
+}
+
 BOOL
 mem_update(virtio_bln_stat_t *mstat)
 {
-    MEMORYSTATUSEX statex = {sizeof(statex)};
+    PERFORMANCE_INFORMATION pi = {sizeof(pi)};
     IEnumWbemClassObject *enumerator = NULL;
     IWbemClassObject *memory = NULL;
-    ULONG retcnt;
-    VARIANT var_val = {0};
-    HRESULT status  = S_OK;
+    ULONG retcnt = 0;
+    HRESULT status;
+    uint16_t i;
+
+    for (i = 0; i < VIRTIO_BALLOON_S_NR; i++) {
+        mem_set_stat(mstat, i, (uint64_t)-1);
+    }
+
+    if (GetPerformanceInfo(&pi, sizeof(pi))) {
+        /*
+         * Available memory includes the standby cache, which Windows gives
+         * back on demand.  Hosts compute the memory in use as total - free.
+         */
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_MEMFREE,
+            (uint64_t)pi.PhysicalAvailable * pi.PageSize);
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_AVAIL,
+            (uint64_t)pi.PhysicalAvailable * pi.PageSize);
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_MEMTOT,
+            (uint64_t)pi.PhysicalTotal * pi.PageSize);
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_CACHES,
+            (uint64_t)pi.SystemCache * pi.PageSize);
+    }
 
     status = g_server->ExecQuery(
         (BSTR)L"WQL",
-        (BSTR)L"SELECT * FROM Win32_PerfFormattedData_PerfOS_Memory",
+        (BSTR)L"SELECT * FROM Win32_PerfRawData_PerfOS_Memory",
         WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
         NULL,
         &enumerator);
-
     if (FAILED(status)) {
-        printf("Cannot execute query");
+        printf("Cannot execute query\n");
         return FALSE;
     }
 
-    while (enumerator) {
-        status = enumerator->Next(WBEM_INFINITE,
-                                  1L,
-                                  &memory,
-                                  &retcnt);
-        if (retcnt == 0) {
-            break;
-        }
-
-        status = memory->Get(L"PagesInputPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PagesInputPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_SWAP_IN].tag = VIRTIO_BALLOON_S_SWAP_IN;
-        mstat[VIRTIO_BALLOON_S_SWAP_IN].val = var_val.ullVal;
-
-        status = memory->Get(L"PagesOutputPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PagesOutputPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_SWAP_OUT].tag = VIRTIO_BALLOON_S_SWAP_OUT;
-        mstat[VIRTIO_BALLOON_S_SWAP_OUT].val = var_val.ullVal;
-
-        status = memory->Get(L"PageReadsPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PageReadsPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_MAJFLT].tag = VIRTIO_BALLOON_S_MAJFLT;
-        mstat[VIRTIO_BALLOON_S_MAJFLT].val = var_val.ullVal;
-
-        status = memory->Get(L"PageFaultsPerSec",
-                             0,
-                             &var_val,
-                             NULL,
-                             NULL);
-
-        if (FAILED(status) || (var_val.vt == VT_NULL)) {
-            printf("Cannot get PageFaultsPerSec");
-            var_val.vt =  (VARTYPE)-1;
-        }
-        mstat[VIRTIO_BALLOON_S_MINFLT].tag = VIRTIO_BALLOON_S_MINFLT;
-        mstat[VIRTIO_BALLOON_S_MINFLT].val = var_val.ullVal;
-
-        if (GlobalMemoryStatusEx(&statex)) {
-            mstat[VIRTIO_BALLOON_S_MEMFREE].tag = VIRTIO_BALLOON_S_MEMFREE;
-            mstat[VIRTIO_BALLOON_S_MEMFREE].val = statex.ullAvailPhys;
-
-            mstat[VIRTIO_BALLOON_S_MEMTOT].tag = VIRTIO_BALLOON_S_MEMTOT;
-            mstat[VIRTIO_BALLOON_S_MEMTOT].val = statex.ullTotalPhys;
-        } else {
-            mstat[VIRTIO_BALLOON_S_MEMFREE].tag = VIRTIO_BALLOON_S_MEMFREE;
-            mstat[VIRTIO_BALLOON_S_MEMFREE].val = (uint64_t)-1;
-
-            mstat[VIRTIO_BALLOON_S_MEMTOT].tag = VIRTIO_BALLOON_S_MEMTOT;
-            mstat[VIRTIO_BALLOON_S_MEMTOT].val = (uint64_t)-1;
-        }
+    enumerator->Next(WBEM_INFINITE, 1L, &memory, &retcnt);
+    if (retcnt) {
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_SWAP_IN,
+            mem_get_counter(memory, L"PagesInputPerSec", pi.PageSize));
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_SWAP_OUT,
+            mem_get_counter(memory, L"PagesOutputPerSec", pi.PageSize));
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_MAJFLT,
+            mem_get_counter(memory, L"PageReadsPerSec", 1));
+        mem_set_stat(mstat, VIRTIO_BALLOON_S_MINFLT,
+            mem_get_counter(memory, L"PageFaultsPerSec", 1));
         memory->Release();
     }
     enumerator->Release();
