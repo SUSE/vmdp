@@ -386,6 +386,12 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
             schedule_worker = FALSE;
         }
     }
+    if (fdx->report_q && fdx->pnpstate == Started) {
+        if (vq_get_buf(fdx->report_q, &len) != NULL) {
+            KeSetEvent(&fdx->report_event, IO_NO_INCREMENT, FALSE);
+            schedule_worker = FALSE;
+        }
+    }
     if (!(vbnctrl_flags & PVCTRL_DISABLE_MEM_STATS) && fdx->stat_q
             && fdx->pnpstate == Started) {
         RPRINTK(DPRTL_DPC, ("virtio_bln_dpc: stat_q.\n"));
@@ -501,6 +507,9 @@ virtio_bln_disable_interrupts(vbln_dev_extn_t *fdx)
     vq_stop_interrupts(fdx->deflate_q);
     vq_stop_interrupts(fdx->inflate_q);
     vq_stop_interrupts(fdx->stat_q);
+    if (fdx->report_q) {
+        vq_stop_interrupts(fdx->report_q);
+    }
 }
 
 static void
@@ -509,6 +518,9 @@ virtio_bln_enable_interrupts(vbln_dev_extn_t *fdx)
     vq_start_interrupts(fdx->deflate_q);
     vq_start_interrupts(fdx->inflate_q);
     vq_start_interrupts(fdx->stat_q);
+    if (fdx->report_q) {
+        vq_start_interrupts(fdx->report_q);
+    }
 }
 
 static void
@@ -522,6 +534,10 @@ virtio_bln_delete_qs(vbln_dev_extn_t *fdx)
         VIRTIO_DEVICE_QUEUE_DELETE(&fdx->vdev, fdx->inflate_q, TRUE);
         fdx->inflate_q = NULL;
     }
+    if (fdx->report_q)  {
+        VIRTIO_DEVICE_QUEUE_DELETE(&fdx->vdev, fdx->report_q, TRUE);
+        fdx->report_q = NULL;
+    }
     if (fdx->stat_q)  {
         VIRTIO_DEVICE_QUEUE_DELETE(&fdx->vdev, fdx->stat_q, TRUE);
         fdx->stat_q = NULL;
@@ -529,6 +545,160 @@ virtio_bln_delete_qs(vbln_dev_extn_t *fdx)
             ExFreePoolWithTag(fdx->stats, VIRTIO_BLN_POOL_TAG);
             fdx->stats = NULL;
         }
+    }
+}
+
+/*
+ * Borrow the free 2 MB chunks found between low and high, tell the host that it
+ * can take their memory back, then return them to Windows.
+ * Returns FALSE when reporting has to end.
+ */
+static BOOLEAN
+virtio_bln_report_window(vbln_dev_extn_t *fdx, PHYSICAL_ADDRESS low,
+                         PHYSICAL_ADDRESS high, ULONG *reported)
+{
+    virtio_buffer_descriptor_t sg[REPORT_MAX_CHUNKS];
+    KLOCK_QUEUE_HANDLE lh;
+    PHYSICAL_ADDRESS skip;
+    PVOID waits[2];
+    PPFN_NUMBER pfn;
+    PMDL mdl;
+    uint8_t *va;
+    ULONG chunks;
+    ULONG i;
+    BOOLEAN zeroed;
+
+    skip.QuadPart = REPORT_CHUNK_SIZE;
+    mdl = MmAllocatePagesForMdlEx(low, high, skip, REPORT_WINDOW_SIZE, MmCached,
+                                  MM_DONT_ZERO_ALLOCATION
+                                      | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS
+                                      | MM_ALLOCATE_FAST_LARGE_PAGES
+                                      | MM_ALLOCATE_NO_WAIT);
+    if (mdl == NULL) {
+        return TRUE;
+    }
+
+    chunks = MmGetMdlByteCount(mdl) / REPORT_CHUNK_SIZE;
+    va = MmGetSystemAddressForMdlSafe(mdl,
+                                      NormalPagePriority | MdlMappingNoExecute);
+    if (chunks == 0 || va == NULL) {
+        if (va) {
+            MmUnmapLockedPages(va, mdl);
+        }
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return TRUE;
+    }
+
+    pfn = MmGetMdlPfnArray(mdl);
+    for (i = 0; i < chunks; i++) {
+        *(volatile uint64_t *)(va + (size_t)i * REPORT_CHUNK_SIZE) =
+            REPORT_MARKER;
+        sg[i].phys_addr = (uint64_t)pfn[i * REPORT_CHUNK_PAGES] << PAGE_SHIFT;
+        sg[i].len = REPORT_CHUNK_SIZE;
+    }
+
+    KeClearEvent(&fdx->report_event);
+    KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
+    vq_add_buf(fdx->report_q, sg, 0, chunks, fdx);
+    vq_kick(fdx->report_q);
+    KeReleaseInStackQueuedSpinLock(&lh);
+
+    waits[0] = &fdx->report_event;
+    waits[1] = &fdx->report_stop_event;
+    if (KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode,
+                                 FALSE, NULL, NULL) != STATUS_WAIT_0) {
+        /* The host may still use the pages, suspend frees them after reset. */
+        MmUnmapLockedPages(va, mdl);
+        fdx->report_mdl = mdl;
+        return FALSE;
+    }
+
+    /* A host that did take the memory back gives zeroed pages on next use. */
+    zeroed = TRUE;
+    for (i = 0; i < chunks; i++) {
+        if (*(volatile uint64_t *)(va + (size_t)i * REPORT_CHUNK_SIZE)) {
+            zeroed = FALSE;
+        }
+    }
+    MmUnmapLockedPages(va, mdl);
+
+    /*
+     * Without the zero flag Windows would clear the pages itself and the host
+     * would have to provide the memory again.
+     */
+    MmFreePagesFromMdlEx(mdl, zeroed ? MM_FREE_MDL_PAGES_ZERO : 0);
+    ExFreePool(mdl);
+    if (!zeroed) {
+        PRINTK(("%s: host keeps reported pages, reporting stopped.\n",
+                VDEV_DRIVER_NAME));
+        return FALSE;
+    }
+    *reported += chunks;
+    return TRUE;
+}
+
+static KSTART_ROUTINE virtio_bln_report_thread;
+
+static void
+virtio_bln_report_thread(PVOID context)
+{
+    vbln_dev_extn_t *fdx = (vbln_dev_extn_t *)context;
+    PPHYSICAL_MEMORY_RANGE ranges;
+    PHYSICAL_ADDRESS low, high, end;
+    LARGE_INTEGER interval;
+    ULONG reported;
+    ULONG i;
+    BOOLEAN more = TRUE;
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 1);
+    interval.QuadPart = Int32x32To64(REPORT_INTERVAL_SEC, -10000000);
+
+    while (more && KeWaitForSingleObject(&fdx->report_stop_event, Executive,
+                                         KernelMode, FALSE, &interval)
+                       == STATUS_TIMEOUT) {
+        ranges = MmGetPhysicalMemoryRanges();
+        if (ranges == NULL) {
+            continue;
+        }
+        reported = 0;
+        for (i = 0; more && ranges[i].NumberOfBytes.QuadPart; i++) {
+            low = ranges[i].BaseAddress;
+            end.QuadPart = low.QuadPart + ranges[i].NumberOfBytes.QuadPart;
+            while (more && low.QuadPart < end.QuadPart) {
+                if ((fdx->low_mem_event && KeReadStateEvent(fdx->low_mem_event))
+                        || KeReadStateEvent(&fdx->report_stop_event)) {
+                    break;
+                }
+                high.QuadPart = (low.QuadPart & ~((LONGLONG)REPORT_WINDOW_SIZE
+                    - 1)) + REPORT_WINDOW_SIZE;
+                if (high.QuadPart > end.QuadPart) {
+                    high = end;
+                }
+                high.QuadPart--;
+                more = virtio_bln_report_window(fdx, low, high, &reported);
+                low.QuadPart = high.QuadPart + 1;
+            }
+        }
+        ExFreePool(ranges);
+        PRINTK(("%s: reported %d MB of free memory.\n",
+                VDEV_DRIVER_NAME, reported * 2));
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static void
+virtio_bln_start_report(vbln_dev_extn_t *fdx)
+{
+    HANDLE handle;
+
+    KeInitializeEvent(&fdx->report_event, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&fdx->report_stop_event, NotificationEvent, FALSE);
+    if (NT_SUCCESS(PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, NULL, NULL,
+                                        NULL, virtio_bln_report_thread, fdx))) {
+        ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+                                  (PVOID *)&fdx->report_thread, NULL);
+        ZwClose(handle);
     }
 }
 
@@ -554,6 +724,13 @@ wdm_device_virtio_init(PFDO_DEVICE_EXTENSION fdx)
             RPRINTK(DPRTL_ON, ("%s %s: enable stats feature\n",
                                VDEV_DRIVER_NAME, __func__));
             virtio_feature_enable(guest_features, VIRTIO_BALLOON_F_STATS_VQ);
+        }
+        if ((vbnctrl_flags & PVCTRL_FREE_PAGE_REPORT)
+                && virtio_is_feature_enabled(host_features,
+                                             VIRTIO_BALLOON_F_STATS_VQ)
+                && virtio_is_feature_enabled(host_features,
+                                             VIRTIO_BALLOON_F_REPORTING)) {
+            virtio_feature_enable(guest_features, VIRTIO_BALLOON_F_REPORTING);
         }
         PRINTK(("%s: setting guest features 0x%llx\n",
                 VDEV_DRIVER_NAME, guest_features));
@@ -618,6 +795,21 @@ wdm_device_virtio_init(PFDO_DEVICE_EXTENSION fdx)
             virtio_bln_update_stats(fdx);
         }
 
+        if (virtio_is_feature_enabled(guest_features,
+                                      VIRTIO_BALLOON_F_REPORTING)) {
+            /* The host numbers its queues without leaving holes. */
+            fdx->report_q = VIRTIO_DEVICE_QUEUE_SETUP(&fdx->vdev,
+                (uint16_t)(VIRTIO_QUEUE_BALLOON_STAT + 1
+                    + (virtio_is_feature_enabled(host_features,
+                        VIRTIO_BALLOON_F_FREE_PAGE_HINT) ? 1 : 0)),
+                NULL,
+                NULL,
+                0,
+                VIRTIO_MSI_NO_VECTOR);
+            PRINTK(("%s %s: free page reporting queue %p.\n",
+                    VDEV_DRIVER_NAME, __func__, fdx->report_q));
+        }
+
         fdx->pfn_list = EX_ALLOC_POOL(VPOOL_NON_PAGED,
                                       PAGE_SIZE,
                                       VIRTIO_BLN_POOL_TAG);
@@ -643,6 +835,9 @@ wdm_device_virtio_init(PFDO_DEVICE_EXTENSION fdx)
                 VDEV_DRIVER_NAME, __func__, virtio_bln_get_pages(fdx)));
 
         virtio_bln_enable_interrupts(fdx);
+        if (fdx->report_q) {
+            virtio_bln_start_report(fdx);
+        }
     } else {
         PRINTK(("%s %s: balloon init failed, %x\n",
                 VDEV_DRIVER_NAME, __func__, status));
@@ -670,6 +865,14 @@ virtio_bln_suspend(vbln_dev_extn_t *fdx)
         KeDelayExecutionThread(KernelMode, FALSE, &timeout);
     }
 
+    if (fdx->report_thread) {
+        KeSetEvent(&fdx->report_stop_event, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(fdx->report_thread, Executive, KernelMode, FALSE,
+                              NULL);
+        ObDereferenceObject(fdx->report_thread);
+        fdx->report_thread = NULL;
+    }
+
     while (fdx->num_pages) {
         RPRINTK(DPRTL_ON, (
             "%s %s: free, pages to be returned %d, freed %d.\n",
@@ -692,6 +895,12 @@ virtio_bln_suspend(vbln_dev_extn_t *fdx)
 
     VIRTIO_DEVICE_RESET(&fdx->vdev);
     virtio_device_reset_features(&fdx->vdev);
+
+    if (fdx->report_mdl) {
+        MmFreePagesFromMdl(fdx->report_mdl);
+        ExFreePool(fdx->report_mdl);
+        fdx->report_mdl = NULL;
+    }
 
     RPRINTK(DPRTL_ON, ("%s %s: irql %d, port status %x\n",
             VDEV_DRIVER_NAME, __func__,
