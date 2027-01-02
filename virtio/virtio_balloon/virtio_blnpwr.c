@@ -142,8 +142,8 @@ PciDrvDispatchSetPowerState(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             PRINTK(("virtio_bln: powering on psp %d.\n",
                 fdx->presuspend_page_cnt));
             wdm_device_virtio_init(fdx);
-            virtio_bln_balloon_pages(fdx);
             fdx->power_state = PowerSystemWorking;
+            virtio_bln_balloon_pages(fdx);
         }
     }
     return STATUS_SUCCESS;

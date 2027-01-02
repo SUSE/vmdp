@@ -118,6 +118,10 @@ virtio_bln_tell_host(vbln_dev_extn_t *fdx,
     NTSTATUS            status;
     LARGE_INTEGER       timeout = {0};
 
+    if (fdx->pnpstate == SurpriseRemovePending) {
+        /* The device is gone, nobody will answer. */
+        return;
+    }
 
     phys_addr = MmGetPhysicalAddress(fdx->pfn_list);
     sg.phys_addr = phys_addr.QuadPart;
@@ -327,6 +331,7 @@ virtio_bln_worker(PDEVICE_OBJECT fdo, PVOID context)
     virtio_bln_work_item_t *vwork_item;
     vbln_dev_extn_t *fdx;
     KLOCK_QUEUE_HANDLE lh;
+    BOOLEAN again;
 
     RPRINTK(DPRTL_ON, ("virtio_bln_worker: in.\n"));
 
@@ -336,15 +341,22 @@ virtio_bln_worker(PDEVICE_OBJECT fdo, PVOID context)
     vwork_item = (virtio_bln_work_item_t *)context;
     fdx = vwork_item->fdx;
 
-    virtio_bln_balloon_pages(fdx);
+    /* The target may change again while the last pages are being handled. */
+    do {
+        fdx->config_changed = FALSE;
+        virtio_bln_balloon_pages(fdx);
+        KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
+        again = fdx->config_changed && fdx->pnpstate == Started;
+        if (!again) {
+            fdx->worker_running = FALSE;
+        }
+        KeReleaseInStackQueuedSpinLock(&lh);
+    } while (again);
 
     if (vwork_item->work_item) {
         IoFreeWorkItem(vwork_item->work_item);
     }
     ExFreePoolWithTag(vwork_item, VIRTIO_BLN_POOL_TAG);
-    KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
-    fdx->worker_running = FALSE;
-    KeReleaseInStackQueuedSpinLock(&lh);
     RPRINTK(DPRTL_ON, ("virtio_bln_worker: out.\n"));
 }
 
@@ -370,7 +382,11 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
         fdx->power_state, fdx->pnpstate));
 
     KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
-    if (fdx->inflate_q && fdx->pnpstate == Started) {
+    /*
+     * The balloon is emptied while the device is being removed, so the answers
+     * of the host have to be seen in every pnp state.
+     */
+    if (fdx->inflate_q && fdx->power_state == PowerSystemWorking) {
         RPRINTK(DPRTL_DPC, ("virtio_bln_dpc: inflate_q.\n"));
         if (vq_get_buf(fdx->inflate_q, &len) != NULL) {
             RPRINTK(DPRTL_ON, ("virtio_bln_dpc: set event inflate_q.\n"));
@@ -378,7 +394,7 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
             schedule_worker = FALSE;
         }
     }
-    if (fdx->deflate_q && fdx->pnpstate == Started) {
+    if (fdx->deflate_q && fdx->power_state == PowerSystemWorking) {
         RPRINTK(DPRTL_DPC, ("virtio_bln_dpc: deflate_q.\n"));
         if (vq_get_buf(fdx->deflate_q, &len) != NULL) {
             RPRINTK(DPRTL_ON, ("virtio_bln_dpc: set event deflate_q.\n"));
@@ -386,7 +402,7 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
             schedule_worker = FALSE;
         }
     }
-    if (fdx->report_q && fdx->pnpstate == Started) {
+    if (fdx->report_q && fdx->power_state == PowerSystemWorking) {
         if (vq_get_buf(fdx->report_q, &len) != NULL) {
             KeSetEvent(&fdx->report_event, IO_NO_INCREMENT, FALSE);
             schedule_worker = FALSE;
@@ -410,7 +426,7 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
         KeReleaseInStackQueuedSpinLock(&lh);
         return;
     }
-    if (!schedule_worker || fdx->worker_running) {
+    if ((!schedule_worker && !fdx->config_changed) || fdx->worker_running) {
         RPRINTK(DPRTL_DPC,
                 ("virtio_bln_dpc: out, worker still running: s %d w %d **\n",
                  schedule_worker, fdx->worker_running));
@@ -461,6 +477,7 @@ wdm_device_isr(IN PKINTERRUPT InterruptObject, IN PVOID context)
 
     vbln_dev_extn_t *fdx;
     BOOLEAN int_serviced;
+    ULONG isr_status;
 
     DPRINTK(DPRTL_INT, ("%s %s: (irql %d) in\n",
                         VDEV_DRIVER_NAME, __func__, KeGetCurrentIrql()));
@@ -469,8 +486,12 @@ wdm_device_isr(IN PKINTERRUPT InterruptObject, IN PVOID context)
         return FALSE;
     }
     fdx = (vbln_dev_extn_t *)context;
-    if (virtio_device_read_isr_status(&fdx->vdev) > 0) {
+    isr_status = virtio_device_read_isr_status(&fdx->vdev);
+    if (isr_status > 0) {
         int_serviced = TRUE;
+        if (isr_status & VIRTIO_PCI_ISR_CONFIG) {
+            fdx->config_changed = TRUE;
+        }
         KeInsertQueueDpc(&fdx->dpc, NULL, NULL);
     } else {
         int_serviced = FALSE;

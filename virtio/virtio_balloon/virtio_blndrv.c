@@ -252,6 +252,8 @@ virtio_bln_dispatch_pnp(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
                     if (vwork_item) {
                         vwork_item->fdx = fdx;
                         vwork_item->work_item = NULL;
+                        /* Keep the DPC from starting a second worker. */
+                        fdx->worker_running = TRUE;
                         virtio_bln_worker(DeviceObject, vwork_item);
                     }
                 } else {

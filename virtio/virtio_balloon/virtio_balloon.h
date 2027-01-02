@@ -152,6 +152,7 @@ typedef struct _FDO_DEVICE_EXTENSION {
     BOOLEAN                     IsFdo;
     BOOLEAN                     tell_host_first;
     BOOLEAN                     worker_running;
+    volatile BOOLEAN            config_changed;
     BOOLEAN                     backend_wants_mem_stats;
     BOOLEAN                     has_new_mem_stats;
     IRP                         *PendingSIrp;
