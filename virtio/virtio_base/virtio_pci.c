@@ -184,7 +184,8 @@ virtio_device_read_isr_status(virtio_device_t *vdev)
     DPRINTK(DPRTL_INT, ("%s %s: read port %p\n",
                         vdev->drv_name, __func__, vdev->isr));
     status = virtio_ioread8((ULONG_PTR)vdev->isr);
-    return status;
+    /* A sleeping or removed device reads as 0xff: not our interrupt. */
+    return status == 0xff ? 0 : status;
 }
 
 int

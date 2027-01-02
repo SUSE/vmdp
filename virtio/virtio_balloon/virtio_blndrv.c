@@ -219,7 +219,6 @@ virtio_bln_dispatch_pnp(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
     PIO_STACK_LOCATION stack;
     PCM_PARTIAL_RESOURCE_LIST raw;
     PCM_PARTIAL_RESOURCE_LIST translated;
-    virtio_bln_work_item_t *vwork_item;
     NTSTATUS status;
 
     fdx = (vbln_dev_extn_t *)DeviceObject->DeviceExtension;
@@ -246,16 +245,7 @@ virtio_bln_dispatch_pnp(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
             if (fdx->pnpstate == NotStarted) {
                 status = wdm_start_device(DeviceObject, raw, translated);
                 if (NT_SUCCESS(status)) {
-                    vwork_item = EX_ALLOC_POOL(VPOOL_NON_PAGED,
-                                               sizeof(virtio_bln_work_item_t),
-                                               VIRTIO_BLN_POOL_TAG);
-                    if (vwork_item) {
-                        vwork_item->fdx = fdx;
-                        vwork_item->work_item = NULL;
-                        /* Keep the DPC from starting a second worker. */
-                        fdx->worker_running = TRUE;
-                        virtio_bln_worker(DeviceObject, vwork_item);
-                    }
+                    virtio_bln_schedule_worker(fdx);
                 } else {
                     PRINTK(("%s: failed wdm_start_device %x\n",
                             __func__, status));
@@ -542,9 +532,11 @@ virtio_bln_dispatch_device_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
             status = STATUS_SUCCESS;
             break;
         }
-        if (inlength >= sizeof(virtio_bln_stat_t) * VIRTIO_BALLOON_S_NR) {
+        /* An older service sends fewer entries. */
+        if (inlength >= sizeof(virtio_bln_stat_t)) {
             mstat = (virtio_bln_stat_t *)Irp->AssociatedIrp.SystemBuffer;
-            for (i = 0; i < VIRTIO_BALLOON_S_NR; i++) {
+            for (i = 0; i < VIRTIO_BALLOON_S_NR
+                    && i < inlength / sizeof(virtio_bln_stat_t); i++) {
                 fdx->stats[i].tag = mstat[i].tag;
                 fdx->stats[i].val = mstat[i].val;
                 RPRINTK(DPRTL_TRC, ("Mem stat %d: tag %d, val %lld\n",
@@ -563,7 +555,7 @@ virtio_bln_dispatch_device_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
             PRINTK(("Incoming stats buf too small: %d. Needed %d\n",
-                    inlength, sizeof(virtio_bln_stat_t) * VIRTIO_BALLOON_S_NR));
+                    inlength, sizeof(virtio_bln_stat_t)));
         }
         break;
     }

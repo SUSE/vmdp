@@ -269,7 +269,7 @@ virtio_bln_get_pages(vbln_dev_extn_t *fdx)
     return (int32_t)(pages - fdx->num_pages);
 }
 
-void
+static void
 virtio_bln_balloon_pages(vbln_dev_extn_t *fdx)
 {
     int32_t target_pages;
@@ -306,6 +306,14 @@ virtio_bln_balloon_pages(vbln_dev_extn_t *fdx)
         virtio_bln_set_pages(fdx, fdx->num_pages);
     } while ((virtio_bln_ulong_t)target_pages != actual_pages);
     RPRINTK(DPRTL_DPC, ("virtio_bln_balloon_pages: out.\n"));
+}
+
+/* Let the DPC start the worker, so that there is never more than one. */
+void
+virtio_bln_schedule_worker(vbln_dev_extn_t *fdx)
+{
+    fdx->config_changed = TRUE;
+    KeInsertQueueDpc(&fdx->dpc, NULL, NULL);
 }
 
 void
@@ -353,9 +361,7 @@ virtio_bln_worker(PDEVICE_OBJECT fdo, PVOID context)
         KeReleaseInStackQueuedSpinLock(&lh);
     } while (again);
 
-    if (vwork_item->work_item) {
-        IoFreeWorkItem(vwork_item->work_item);
-    }
+    IoFreeWorkItem(vwork_item->work_item);
     ExFreePoolWithTag(vwork_item, VIRTIO_BLN_POOL_TAG);
     RPRINTK(DPRTL_ON, ("virtio_bln_worker: out.\n"));
 }
@@ -372,7 +378,6 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
     KLOCK_QUEUE_HANDLE lh;
     virtio_bln_work_item_t *vwork_item;
     unsigned int len;
-    BOOLEAN schedule_worker = TRUE;
 
     if (context == NULL) {
         return;
@@ -391,7 +396,6 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
         if (vq_get_buf(fdx->inflate_q, &len) != NULL) {
             RPRINTK(DPRTL_ON, ("virtio_bln_dpc: set event inflate_q.\n"));
             KeSetEvent (&fdx->inflate_event, IO_NO_INCREMENT, FALSE);
-            schedule_worker = FALSE;
         }
     }
     if (fdx->deflate_q && fdx->power_state == PowerSystemWorking) {
@@ -399,13 +403,11 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
         if (vq_get_buf(fdx->deflate_q, &len) != NULL) {
             RPRINTK(DPRTL_ON, ("virtio_bln_dpc: set event deflate_q.\n"));
             KeSetEvent (&fdx->deflate_event, IO_NO_INCREMENT, FALSE);
-            schedule_worker = FALSE;
         }
     }
     if (fdx->report_q && fdx->power_state == PowerSystemWorking) {
         if (vq_get_buf(fdx->report_q, &len) != NULL) {
             KeSetEvent(&fdx->report_event, IO_NO_INCREMENT, FALSE);
-            schedule_worker = FALSE;
         }
     }
     if (!(vbnctrl_flags & PVCTRL_DISABLE_MEM_STATS) && fdx->stat_q
@@ -420,16 +422,16 @@ virtio_bln_dpc(PKDPC dpc, void *context, void *s1, void *s2)
             }
         }
     }
-    if (fdx->pnpstate != Started || fdx->power_state == PowerSystemHibernate) {
+    if (fdx->pnpstate != Started || fdx->power_state != PowerSystemWorking) {
         RPRINTK(DPRTL_DPC, ("virtio_bln_dpc: out, pnp state %x.\n",
             fdx->pnpstate));
         KeReleaseInStackQueuedSpinLock(&lh);
         return;
     }
-    if ((!schedule_worker && !fdx->config_changed) || fdx->worker_running) {
+    if (!fdx->config_changed || fdx->worker_running) {
         RPRINTK(DPRTL_DPC,
-                ("virtio_bln_dpc: out, worker still running: s %d w %d **\n",
-                 schedule_worker, fdx->worker_running));
+                ("virtio_bln_dpc: out, config changed %d worker running %d\n",
+                 fdx->config_changed, fdx->worker_running));
         KeReleaseInStackQueuedSpinLock(&lh);
         return;
     }
@@ -525,9 +527,16 @@ virtio_bln_dev_reset(vbln_dev_extn_t *fdx)
 static void
 virtio_bln_disable_interrupts(vbln_dev_extn_t *fdx)
 {
-    vq_stop_interrupts(fdx->deflate_q);
-    vq_stop_interrupts(fdx->inflate_q);
-    vq_stop_interrupts(fdx->stat_q);
+    /* The queues are missing when the device failed to start or to wake up. */
+    if (fdx->deflate_q) {
+        vq_stop_interrupts(fdx->deflate_q);
+    }
+    if (fdx->inflate_q) {
+        vq_stop_interrupts(fdx->inflate_q);
+    }
+    if (fdx->stat_q) {
+        vq_stop_interrupts(fdx->stat_q);
+    }
     if (fdx->report_q) {
         vq_stop_interrupts(fdx->report_q);
     }
@@ -850,12 +859,21 @@ virtio_bln_suspend(vbln_dev_extn_t *fdx)
 {
     LARGE_INTEGER timeout;
     KLOCK_QUEUE_HANDLE lh;
+    BOOLEAN claimed;
 
     PRINTK(("%s %s: pages to be returned %d\n",
             VDEV_DRIVER_NAME, __func__, fdx->num_pages));
 
     timeout.QuadPart = -10000000; /* 1 second */
-    while (fdx->worker_running) {
+    /* Take the place of the worker, so that no new one can start. */
+    for (;;) {
+        KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
+        claimed = !fdx->worker_running;
+        fdx->worker_running = TRUE;
+        KeReleaseInStackQueuedSpinLock(&lh);
+        if (claimed) {
+            break;
+        }
         PRINTK(("%s %s: waiting for worker to finish.\n",
                 VDEV_DRIVER_NAME, __func__));
         KeDelayExecutionThread(KernelMode, FALSE, &timeout);
@@ -883,6 +901,7 @@ virtio_bln_suspend(vbln_dev_extn_t *fdx)
     /* Keep the DPC from functioning after interrupts are disabled. */
     KeAcquireInStackQueuedSpinLock(&fdx->balloon_lock, &lh);
     fdx->power_state = PowerSystemSleeping3;
+    fdx->worker_running = FALSE;
     KeReleaseInStackQueuedSpinLock(&lh);
 
     virtio_device_remove_status(&fdx->vdev, VIRTIO_CONFIG_S_DRIVER_OK);
@@ -927,6 +946,7 @@ virtio_bln_destroy(vbln_dev_extn_t *fdx)
             IoDisconnectInterrupt(DriverInterruptObj);
             DriverInterruptObj = NULL;
         }
+        KeFlushQueuedDpcs();
 
         wdm_unmap_io_space(fdx);
         fdx->sig = 0;

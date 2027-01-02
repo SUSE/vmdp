@@ -178,7 +178,7 @@ KDEFERRED_ROUTINE virtio_bln_dpc;
 
 virtio_bln_ulong_t virtio_bln_free_pages(vbln_dev_extn_t *fdx,
                                          virtio_bln_ulong_t target);
-void virtio_bln_balloon_pages(vbln_dev_extn_t *fdx);
+void virtio_bln_schedule_worker(vbln_dev_extn_t *fdx);
 void virtio_bln_update_stats(vbln_dev_extn_t *fdx);
 void virtio_bln_suspend(vbln_dev_extn_t *fdx);
 void virtio_bln_destroy(vbln_dev_extn_t *fdx);
