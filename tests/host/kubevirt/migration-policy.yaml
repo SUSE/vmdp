@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright 2026 SUSE LLC
+#
+# Live migration under heavy guest writes does not converge with plain pre-copy (the guest dirties memory faster
+# than it is copied).  Auto-converge throttles the guest's vCPUs until it does.  Selects VMs from gen-vm.py.
+apiVersion: migrations.kubevirt.io/v1alpha1
+kind: MigrationPolicy
+metadata:
+  name: vmdp-tests-autoconverge
+spec:
+  allowAutoConverge: true
+  completionTimeoutPerGiB: 300
+  selectors:
+    virtualMachineInstanceSelector:
+      vmdp-tests/vm: vmdp-test
