@@ -141,7 +141,7 @@ HKR, Ndi\params\MTU,               base,      0, "10"
 HKR, Ndi\params\MTU,               type,      0, "long"
 
 HKR, Ndi\Params\LinkSpeed,         ParamDesc, 0, %LinkSpeed%
-HKR, Ndi\Params\LinkSpeed,         Default,   0, "1000"
+HKR, Ndi\Params\LinkSpeed,         Default,   0, "10000"
 HKR, Ndi\Params\LinkSpeed,         type,      0, "enum"
 HKR, Ndi\Params\LinkSpeed\enum,    "10000",   0, "10 Gbps"
 HKR, Ndi\Params\LinkSpeed\enum,    "1000",    0, "1 Gbps"

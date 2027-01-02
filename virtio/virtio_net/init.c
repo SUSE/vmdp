@@ -61,6 +61,8 @@ static NDIS_STRING reg_mtu_name =
     NDIS_STRING_CONST("MTU");
 static NDIS_STRING reg_link_speed_name =
     NDIS_STRING_CONST("LinkSpeed");
+static NDIS_STRING reg_link_speed_raised_name =
+    NDIS_STRING_CONST("LinkSpeedRaised");
 
 #ifdef VNIF_RCV_DELAY
 static NDIS_STRING reg_delay_name =
@@ -616,6 +618,54 @@ VNIFReadPrintMaskRegParameter(PVNIF_ADAPTER adapter)
     return status;
 }
 
+/*
+ * The default link speed used to be 1 Gbps and Windows keeps it on upgrade.
+ * Raise it once per adapter; 1 Gbps selected after that is left alone.
+ */
+static void
+vnif_raise_old_default_link_speed(PVNIF_ADAPTER adapter,
+    NDIS_HANDLE config_handle)
+{
+    PNDIS_CONFIGURATION_PARAMETER returned_value;
+    NDIS_CONFIGURATION_PARAMETER reg_value;
+    NDIS_STRING speed = NDIS_STRING_CONST("10000");
+    NDIS_STATUS status;
+
+    NdisReadConfiguration(
+        &status,
+        &returned_value,
+        config_handle,
+        &reg_link_speed_raised_name,
+        NdisParameterInteger);
+    if (status == NDIS_STATUS_SUCCESS) {
+        return;
+    }
+
+    if (adapter->ul64LinkSpeed == VNIF_OLD_DEFAULT_REG_LINK_SPEED) {
+        speed.Length = speed.MaximumLength; /* include the terminator */
+        reg_value.ParameterType = NdisParameterString;
+        reg_value.ParameterData.StringData = speed;
+        NdisWriteConfiguration(
+            &status,
+            config_handle,
+            &reg_link_speed_name,
+            &reg_value);
+        if (status != NDIS_STATUS_SUCCESS) {
+            return;
+        }
+        adapter->ul64LinkSpeed = VNIF_DEFAULT_REG_LINK_SPEED;
+        PRINTK(("VNIF: link speed raised from 1 to 10 Gbps.\n"));
+    }
+
+    reg_value.ParameterType = NdisParameterInteger;
+    reg_value.ParameterData.IntegerData = 1;
+    NdisWriteConfiguration(
+        &status,
+        config_handle,
+        &reg_link_speed_raised_name,
+        &reg_value);
+}
+
 NDIS_STATUS
 VNIFReadRegParameters(PVNIF_ADAPTER adapter)
 {
@@ -1065,14 +1115,15 @@ VNIFReadRegParameters(PVNIF_ADAPTER adapter)
         } else {
             adapter->ul64LinkSpeed = VNIF_DEFAULT_REG_LINK_SPEED;
         }
+        vnif_raise_old_default_link_speed(adapter, config_handle);
         RPRINTK(DPRTL_INIT,
             ("VNIF: NdisReadConfiguration LinkSpeed (%lld) status %x\n",
              adapter->ul64LinkSpeed, status));
-    }
-    if (adapter->ul64LinkSpeed > VNIF_MAX_REG_LINK_SPEED) {
-        adapter->ul64LinkSpeed = VNIF_MAX_REG_LINK_SPEED;
-    } else if (adapter->ul64LinkSpeed < VNIF_MIN_REG_LINK_SPEED) {
-        adapter->ul64LinkSpeed = VNIF_MIN_REG_LINK_SPEED;
+        if (adapter->ul64LinkSpeed > VNIF_MAX_REG_LINK_SPEED) {
+            adapter->ul64LinkSpeed = VNIF_MAX_REG_LINK_SPEED;
+        } else if (adapter->ul64LinkSpeed < VNIF_MIN_REG_LINK_SPEED) {
+            adapter->ul64LinkSpeed = VNIF_MIN_REG_LINK_SPEED;
+        }
     }
     adapter->ul64LinkSpeed *= VNIF_BASE_LINK_SPEED;
 
