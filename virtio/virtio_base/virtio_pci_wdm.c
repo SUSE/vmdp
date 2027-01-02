@@ -368,6 +368,7 @@ wdm_fdo_stop_device(IN PDEVICE_OBJECT fdo)
             DriverInterruptObj = NULL;
         }
     }
+    KeFlushQueuedDpcs();
 
     RPRINTK(DPRTL_ON, ("<-- %s %s\n", VDEV_DRIVER_NAME, __func__));
 }
