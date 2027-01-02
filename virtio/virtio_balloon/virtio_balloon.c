@@ -563,28 +563,19 @@ virtio_bln_report_window(vbln_dev_extn_t *fdx, PHYSICAL_ADDRESS low,
     PVOID waits[2];
     PPFN_NUMBER pfn;
     PMDL mdl;
-    uint8_t *va;
     ULONG chunks;
     ULONG i;
-    BOOLEAN zeroed;
 
     skip.QuadPart = REPORT_CHUNK_SIZE;
     mdl = MmAllocatePagesForMdlEx(low, high, skip, REPORT_WINDOW_SIZE, MmCached,
                                   MM_DONT_ZERO_ALLOCATION
-                                      | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS
-                                      | MM_ALLOCATE_FAST_LARGE_PAGES
-                                      | MM_ALLOCATE_NO_WAIT);
+                                      | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
     if (mdl == NULL) {
         return TRUE;
     }
 
     chunks = MmGetMdlByteCount(mdl) / REPORT_CHUNK_SIZE;
-    va = MmGetSystemAddressForMdlSafe(mdl,
-                                      NormalPagePriority | MdlMappingNoExecute);
-    if (chunks == 0 || va == NULL) {
-        if (va) {
-            MmUnmapLockedPages(va, mdl);
-        }
+    if (chunks == 0) {
         MmFreePagesFromMdl(mdl);
         ExFreePool(mdl);
         return TRUE;
@@ -592,8 +583,6 @@ virtio_bln_report_window(vbln_dev_extn_t *fdx, PHYSICAL_ADDRESS low,
 
     pfn = MmGetMdlPfnArray(mdl);
     for (i = 0; i < chunks; i++) {
-        *(volatile uint64_t *)(va + (size_t)i * REPORT_CHUNK_SIZE) =
-            REPORT_MARKER;
         sg[i].phys_addr = (uint64_t)pfn[i * REPORT_CHUNK_PAGES] << PAGE_SHIFT;
         sg[i].len = REPORT_CHUNK_SIZE;
     }
@@ -609,31 +598,17 @@ virtio_bln_report_window(vbln_dev_extn_t *fdx, PHYSICAL_ADDRESS low,
     if (KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode,
                                  FALSE, NULL, NULL) != STATUS_WAIT_0) {
         /* The host may still use the pages, suspend frees them after reset. */
-        MmUnmapLockedPages(va, mdl);
         fdx->report_mdl = mdl;
         return FALSE;
     }
 
-    /* A host that did take the memory back gives zeroed pages on next use. */
-    zeroed = TRUE;
-    for (i = 0; i < chunks; i++) {
-        if (*(volatile uint64_t *)(va + (size_t)i * REPORT_CHUNK_SIZE)) {
-            zeroed = FALSE;
-        }
-    }
-    MmUnmapLockedPages(va, mdl);
-
     /*
-     * Without the zero flag Windows would clear the pages itself and the host
-     * would have to provide the memory again.
+     * Never touch the pages here, nor give them back with MmFreePagesFromMdlEx
+     * and MM_FREE_MDL_PAGES_ZERO: it clears them, so the host has to provide
+     * the memory again.
      */
-    MmFreePagesFromMdlEx(mdl, zeroed ? MM_FREE_MDL_PAGES_ZERO : 0);
+    MmFreePagesFromMdl(mdl);
     ExFreePool(mdl);
-    if (!zeroed) {
-        PRINTK(("%s: host keeps reported pages, reporting stopped.\n",
-                VDEV_DRIVER_NAME));
-        return FALSE;
-    }
     *reported += chunks;
     return TRUE;
 }

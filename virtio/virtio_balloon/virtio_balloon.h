@@ -78,7 +78,6 @@
 #define REPORT_MAX_CHUNKS       16
 #define REPORT_WINDOW_SIZE      (REPORT_MAX_CHUNKS * REPORT_CHUNK_SIZE)
 #define REPORT_INTERVAL_SEC     30
-#define REPORT_MARKER           0x564d445046524545ULL
 
 typedef uint32_t virtio_bln_pfn_t;
 typedef int32_t virtio_bln_long_t;
