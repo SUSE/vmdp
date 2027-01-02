@@ -101,6 +101,7 @@ typedef struct _FDO_DEVICE_EXTENSION {
     PDEVICE_OBJECT LowerDevice;
     KDPC int_dpc;
     SYSTEM_POWER_STATE power_state;
+    PIRP               system_power_irp;
     DEVICE_POWER_STATE dpower_state;
     uint64_t host_features;
     uint64_t guest_features;

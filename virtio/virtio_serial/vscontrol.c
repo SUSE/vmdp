@@ -135,7 +135,7 @@ vserial_ctrl_msg_get(IN PFDO_DEVICE_EXTENSION fdx)
 
     vq = fdx->c_ivq;
     if (vq) {
-        while ((buf = vq_get_buf(vq, &len))) {
+        while ((buf = vq_get_buf(vq, &len)) != NULL) {
             KeReleaseInStackQueuedSpinLock(&lh);
             buf->len = len;
             buf->offset = 0;

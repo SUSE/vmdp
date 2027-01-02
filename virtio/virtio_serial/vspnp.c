@@ -382,8 +382,11 @@ wdm_device_powerup(IN FDO_DEVICE_EXTENSION *fdx)
             VDEV_DRIVER_NAME, __func__, status));
         return status;
     }
-    vserial_fill_queue(fdx->c_ivq, &fdx->cvq_lock);
-    vq_start_interrupts(fdx->c_ivq);
+    /* A single port device has no control queues. */
+    if (fdx->c_ivq) {
+        vserial_fill_queue(fdx->c_ivq, &fdx->cvq_lock);
+        vq_start_interrupts(fdx->c_ivq);
+    }
 
     virtio_device_add_status(&fdx->vdev, VIRTIO_CONFIG_S_DRIVER_OK);
 
@@ -477,7 +480,8 @@ FDO_Pnp(
 #ifdef DBG
             if  (NT_SUCCESS(status)) {
                 /* Check if we missed the ctrl message from powerup. */
-                if (vq_has_unconsumed_responses(fdx->c_ivq)) {
+                if (fdx->c_ivq
+                        && vq_has_unconsumed_responses(fdx->c_ivq)) {
                     PRINTK(("%s %s: there's a message buffer to be processed\n",
                             VDEV_DRIVER_NAME, __func__));
                     if (virtio_device_read_isr_status(&fdx->vdev) > 0) {

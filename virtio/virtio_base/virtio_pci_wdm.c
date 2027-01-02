@@ -368,6 +368,7 @@ wdm_fdo_stop_device(IN PDEVICE_OBJECT fdo)
             DriverInterruptObj = NULL;
         }
     }
+    KeFlushQueuedDpcs();
 
     RPRINTK(DPRTL_ON, ("<-- %s %s\n", VDEV_DRIVER_NAME, __func__));
 }
@@ -435,4 +436,125 @@ wdm_send_irp_synchronous(
     }
 
     return status;
+}
+
+static REQUEST_POWER_COMPLETE wdm_device_power_done;
+static IO_COMPLETION_ROUTINE wdm_system_resume_done;
+
+/* The device changed its power state: finish the system power irp. */
+static VOID
+wdm_device_power_done(
+  IN PDEVICE_OBJECT DeviceObject,
+  IN UCHAR MinorFunction,
+  IN POWER_STATE PowerState,
+  IN PVOID Context,
+  IN PIO_STATUS_BLOCK IoStatus)
+{
+    FDO_DEVICE_EXTENSION *fdx = (FDO_DEVICE_EXTENSION *)Context;
+    PIRP irp = fdx->system_power_irp;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(MinorFunction);
+    UNREFERENCED_PARAMETER(IoStatus);
+
+    fdx->system_power_irp = NULL;
+    PoStartNextPowerIrp(irp);
+    if (PowerState.DeviceState == PowerDeviceD0) {
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    } else {
+        IoSkipCurrentIrpStackLocation(irp);
+        PoCallDriver(fdx->LowerDevice, irp);
+    }
+}
+
+static NTSTATUS
+wdm_request_device_power(FDO_DEVICE_EXTENSION *fdx, IN PIRP Irp,
+                         DEVICE_POWER_STATE device_state)
+{
+    POWER_STATE state;
+    NTSTATUS status;
+
+    state.DeviceState = device_state;
+    fdx->system_power_irp = Irp;
+    status = PoRequestPowerIrp(fdx->Pdo, IRP_MN_SET_POWER, state,
+                               wdm_device_power_done, fdx, NULL);
+    if (!NT_SUCCESS(status)) {
+        PRINTK(("%s %s: PoRequestPowerIrp failed 0x%x\n",
+                VDEV_DRIVER_NAME, __func__, status));
+        fdx->system_power_irp = NULL;
+    }
+    return status;
+}
+
+static NTSTATUS
+wdm_system_resume_done(
+  IN PDEVICE_OBJECT DeviceObject,
+  IN PIRP Irp,
+  IN PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (NT_SUCCESS(Irp->IoStatus.Status) &&
+            NT_SUCCESS(wdm_request_device_power((FDO_DEVICE_EXTENSION *)Context,
+                                                Irp, PowerDeviceD0))) {
+        return STATUS_MORE_PROCESSING_REQUIRED;
+    }
+    PoStartNextPowerIrp(Irp);
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+/*
+ * The bus driver only saves and restores the interrupt setup of the device
+ * when the device itself goes to D3 and back to D0.
+ */
+NTSTATUS
+wdm_set_power(
+  IN PDEVICE_OBJECT fdo,
+  IN PIRP Irp,
+  IN PDRIVER_DISPATCH set_state)
+{
+    PFDO_DEVICE_EXTENSION fdx = (PFDO_DEVICE_EXTENSION)fdo->DeviceExtension;
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS status;
+
+    if (stack->Parameters.Power.Type == DevicePowerState) {
+        if (stack->Parameters.Power.State.DeviceState == PowerDeviceD0 &&
+                fdx->system_power_irp != NULL) {
+            status = wdm_send_irp_synchronous(fdx->LowerDevice, Irp);
+            if (NT_SUCCESS(status)) {
+                set_state(fdo, fdx->system_power_irp);
+            }
+            PoStartNextPowerIrp(Irp);
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return status;
+        }
+    } else if (stack->Parameters.Power.State.SystemState ==
+               PowerSystemWorking) {
+        if (fdx->power_state == PowerSystemSleeping3 ||
+                fdx->power_state == PowerSystemHibernate) {
+            IoMarkIrpPending(Irp);
+            IoCopyCurrentIrpStackLocationToNext(Irp);
+            IoSetCompletionRoutine(Irp, wdm_system_resume_done, fdx,
+                                   TRUE, TRUE, TRUE);
+            PoCallDriver(fdx->LowerDevice, Irp);
+            return STATUS_PENDING;
+        }
+    } else {
+        set_state(fdo, Irp);
+        if (fdx->power_state == PowerSystemSleeping3 ||
+                fdx->power_state == PowerSystemHibernate) {
+            IoMarkIrpPending(Irp);
+            if (!NT_SUCCESS(wdm_request_device_power(fdx, Irp,
+                                                     PowerDeviceD3))) {
+                PoStartNextPowerIrp(Irp);
+                IoSkipCurrentIrpStackLocation(Irp);
+                PoCallDriver(fdx->LowerDevice, Irp);
+            }
+            return STATUS_PENDING;
+        }
+    }
+
+    PoStartNextPowerIrp(Irp);
+    IoSkipCurrentIrpStackLocation(Irp);
+    return PoCallDriver(fdx->LowerDevice, Irp);
 }

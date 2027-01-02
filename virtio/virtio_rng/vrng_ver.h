@@ -28,8 +28,8 @@
 #define _VRNG_VER_H
 
 
-#define VER_FILEVERSION             1,0,0,21
-#define VER_FILEVERSION_STR         "1.0.0.21\0"
+#define VER_FILEVERSION             1,0,0,23
+#define VER_FILEVERSION_STR         "1.0.0.23\0"
 
 #define VER_LEGALCOPYRIGHT_STR      "Copyright \251 2017-2026 SUSE All rights reserved.", "\0"
 

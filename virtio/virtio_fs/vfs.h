@@ -130,6 +130,7 @@ typedef struct _FDO_DEVICE_EXTENSION {
     KSPIN_LOCK *qlock;
     KSPIN_LOCK req_lock;
     SYSTEM_POWER_STATE power_state;
+    PIRP               system_power_irp;
     DEVICE_POWER_STATE dpower_state;
     uint64_t guest_features;
     uint32_t num_queues;

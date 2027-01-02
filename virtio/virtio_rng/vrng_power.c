@@ -78,8 +78,7 @@ vrng_fdo_power(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     switch (stack->MinorFunction) {
     case IRP_MN_SET_POWER:
-        status = PciDrvDispatchSetPowerState(DeviceObject, Irp);
-        status = PciDrvDispatchPowerDefault(DeviceObject, Irp);
+        status = wdm_set_power(DeviceObject, Irp, PciDrvDispatchSetPowerState);
         break;
 
     case IRP_MN_QUERY_POWER:

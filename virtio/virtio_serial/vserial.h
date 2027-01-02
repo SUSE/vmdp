@@ -243,6 +243,7 @@ typedef struct _FDO_DEVICE_EXTENSION {
     IO_REMOVE_LOCK RemoveLock;
     FAST_MUTEX Mutex;
     SYSTEM_POWER_STATE power_state;
+    PIRP               system_power_irp;
         DEVICE_POWER_STATE dpower_state;
     LIST_ENTRY list_of_pdos;
 

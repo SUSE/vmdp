@@ -40,6 +40,8 @@ vrng_read_request_cancel(PDEVICE_OBJECT DeviceObject, PIRP request)
                        request, request->IoStatus.Status, request->Cancel));
 
     fdx = (PFDO_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    /* The other paths take the cancel lock while they hold vq_lock. */
+    IoReleaseCancelSpinLock(request->CancelIrql);
     KeAcquireInStackQueuedSpinLock(&fdx->vq_lock, &lh);
 
     iter = &fdx->read_buffers_list;
@@ -61,7 +63,6 @@ vrng_read_request_cancel(PDEVICE_OBJECT DeviceObject, PIRP request)
     request->IoStatus.Information = 0;
     request->IoStatus.Status = STATUS_CANCELLED;
     KeReleaseInStackQueuedSpinLock(&lh);
-    IoReleaseCancelSpinLock(request->CancelIrql);
     vrng_complete_request(request, IO_NO_INCREMENT);
 
     RPRINTK(DPRTL_RX, ("<-- %s: cpu %d\n",

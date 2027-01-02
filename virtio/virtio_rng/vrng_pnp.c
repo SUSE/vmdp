@@ -127,8 +127,6 @@ static void
 vrng_return_vq_entries(FDO_DEVICE_EXTENSION *fdx)
 {
     read_buffer_entry_t *entry;
-    PIO_STACK_LOCATION  stack;
-    KIRQL irql;
 
     RPRINTK(DPRTL_TRC, ("--> %s\n", __func__));
     fdx->read_buffers_list.Next = NULL;
@@ -137,13 +135,12 @@ vrng_return_vq_entries(FDO_DEVICE_EXTENSION *fdx)
         if (entry->request != NULL) {
             RPRINTK(DPRTL_TRC, ("%s: Canceling entry %p request %p\n",
                     __func__, entry, entry->request));
-            stack = IoGetCurrentIrpStackLocation(entry->request);
-            entry->request->IoStatus.Information = 0;
-            entry->request->IoStatus.Status = STATUS_CANCELLED;
-            IoAcquireCancelSpinLock(&irql);
-            IoSetCancelRoutine(entry->request, NULL);
-            IoReleaseCancelSpinLock(irql);
-            vrng_complete_request(entry->request, IO_NO_INCREMENT);
+            /* Otherwise the cancel routine completes the request. */
+            if (IoSetCancelRoutine(entry->request, NULL) != NULL) {
+                entry->request->IoStatus.Information = 0;
+                entry->request->IoStatus.Status = STATUS_CANCELLED;
+                vrng_complete_request(entry->request, IO_NO_INCREMENT);
+            }
         }
         ExFreePoolWithTag(entry->buffer, VRNG_POOL_TAG);
         ExFreePoolWithTag(entry, VRNG_POOL_TAG);
@@ -188,6 +185,8 @@ wdm_device_powerdown(FDO_DEVICE_EXTENSION *fdx)
 
     RPRINTK(DPRTL_ON, ("--> %s %s\n", VDEV_DRIVER_NAME, __func__));
 
+    /* The host must not write to the buffers any more when they are freed. */
+    VIRTIO_DEVICE_RESET(&fdx->vdev);
     KeAcquireInStackQueuedSpinLock(&fdx->vq_lock, &lh);
     if (fdx->vq) {
         vq_stop_interrupts(fdx->vq);
